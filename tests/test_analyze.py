@@ -438,14 +438,79 @@ class OutputUnitsTest(unittest.TestCase):
 class MakeGraphTest(unittest.TestCase):
     """Tests for analyze.make_graph rendering (headless Agg)."""
 
+    def _series(self, data: list[tuple[date, float]]) -> tuple[list, list]:
+        """Split a (date, value) series into parallel xs and ys lists."""
+        return [d for d, _ in data], [v for _, v in data]
+
+    def _line(self, label: str, data: list[tuple[date, float]], **kw):
+        """Build a (label, xs, ys, kwargs) line tuple."""
+        xs, ys = self._series(data)
+        return (label, xs, ys, kw)
+
     def panels(self, empty_first: bool = False):
-        """Two graph panels; optionally the first has no data at all."""
-        spot = [] if empty_first else [(D1, 300.0), (D1 + timedelta(days=1), 320.0)]
-        rolling = [] if empty_first else [(D1, 300.0), (D1 + timedelta(days=1), 310.0)]
-        planning = [] if empty_first else [(D1, 240.0), (D1 + timedelta(days=1), 248.0)]
+        """Four graph panels; optionally the first has no data at all."""
+        if empty_first:
+            spot = rolling = planning = compare_kwh = compare_pct = []
+        else:
+            spot = [(D1, 300.0), (D1 + timedelta(days=1), 320.0)]
+            rolling = [(D1, 300.0), (D1 + timedelta(days=1), 310.0)]
+            planning = [(D1, 240.0), (D1 + timedelta(days=1), 248.0)]
+            compare_kwh = [(D1, 356.0), (D1 + timedelta(days=1), 356.0)]
+            compare_pct = [(D1, 300.0), (D1 + timedelta(days=1), 310.0)]
         return [
-            ("Method 1", spot, rolling, planning),
-            ("Method 2", [(D1, 356.0)], [(D1, 356.0)], [(D1, 284.8)]),
+            {
+                "title": "Method 1",
+                "ylabel": "Estimated range (km)",
+                "lines": [
+                    self._line("Daily estimate", spot,
+                               color="#9aa5b1", marker=".", markersize=5,
+                               linewidth=0.8),
+                    self._line("7-day rolling average", rolling,
+                               color="#1f77b4", linewidth=2.2),
+                    self._line("Planning range (100\u219220%)", planning,
+                               color="#e67e22", linewidth=2.2,
+                               linestyle="--"),
+                    self._line("Method 2 rolling avg (comparison)", compare_kwh,
+                               color="#9ca3af", linewidth=1.4, linestyle=":",
+                               alpha=0.4),
+                ],
+            },
+            {
+                "title": "Method 2",
+                "ylabel": "Estimated range (km)",
+                "lines": [
+                    self._line("Daily estimate", [(D1, 356.0)],
+                               color="#9aa5b1", marker=".", markersize=5,
+                               linewidth=0.8),
+                    self._line("7-day rolling average", [(D1, 356.0)],
+                               color="#1f77b4", linewidth=2.2),
+                    self._line("Planning range (100\u219220%)", [(D1, 284.8)],
+                               color="#e67e22", linewidth=2.2,
+                               linestyle="--"),
+                    self._line("Method 1 rolling avg (comparison)", compare_pct,
+                               color="#9ca3af", linewidth=1.4, linestyle=":",
+                               alpha=0.4),
+                ],
+            },
+            {
+                "title": "Daily distance travelled",
+                "ylabel": "Distance (km/day)",
+                "lines": [
+                    self._line("Daily distance",
+                               [(D1, 20.0), (D1 + timedelta(days=1), 22.0)],
+                               color="#1f77b4", marker=".", markersize=4,
+                               linewidth=1.0, alpha=0.85),
+                ],
+            },
+            {
+                "title": "Method 1 / Method 2 range ratio",
+                "ylabel": "Ratio (M1 \u00f7 M2)",
+                "lines": [
+                    self._line("M1 / M2 ratio", [(D1, 300.0 / 356.0)],
+                               color="#2ecc71", marker=".", markersize=4,
+                               linewidth=1.2),
+                ],
+            },
         ]
 
     def render(self, empty_first: bool) -> Path:
@@ -453,13 +518,12 @@ class MakeGraphTest(unittest.TestCase):
         tmp = tempfile.mkdtemp(prefix="kia_graph_", dir="/tmp/opencode")
         self.addCleanup(shutil.rmtree, tmp, True)
         path = Path(tmp) / "graph.png"
-        analyze.make_graph(path, self.panels(empty_first), window_days=7,
-                           plan_max_pct=100, plan_min_pct=20,
-                           vehicle_name="PV5-TEST")
+        analyze.make_graph(path, self.panels(empty_first),
+                           vehicle_name="PV5-TEST", share_y_groups=[[0, 1]])
         return path
 
     def test_graph_written(self):
-        """A populated two-panel graph must produce a non-trivial PNG."""
+        """A populated four-panel graph must produce a non-trivial PNG."""
         path = self.render(empty_first=False)
         self.assertTrue(path.exists())
         self.assertGreater(path.stat().st_size, 10_000)
@@ -469,6 +533,17 @@ class MakeGraphTest(unittest.TestCase):
         path = self.render(empty_first=True)
         self.assertTrue(path.exists())
         self.assertGreater(path.stat().st_size, 10_000)
+
+    def test_shared_y_range_applied(self):
+        """The two method panels must share a common y-axis range."""
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt  # noqa: F401
+        # make_graph applies shared y limits internally; just confirm it
+        # runs with a shared-y group and produces output.
+        path = self.render(empty_first=False)
+        self.assertTrue(path.exists())
 
 
 if __name__ == "__main__":

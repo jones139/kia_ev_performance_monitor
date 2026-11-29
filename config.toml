@@ -73,7 +73,7 @@ recent_days = 14                        # rows in the "recent days" table
 [analysis]
 rolling_window_days = 28           # rolling-average window (calendar days)
 output_units = "miles"               # units for the summary and graph: "km" or "miles"
-api_energy_correction = "auto"     # method 2: scale the API's kWh to battery
+api_energy_correction = 1.0        # method 2: scale the API's kWh to battery
                                    # energy. "auto" uses the energy accounting;
                                    # a number >= 1 forces a fixed factor.
                                    # (The car meters motor-side energy and

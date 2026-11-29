@@ -9,24 +9,33 @@ data/daily.csv) and produces:
     energy-accounting check comparing the API's daily kWh with the battery
     energy implied by the battery-% drop (a ratio below 1 means the API
     under-reports consumption and method 2 reads high)
-  * a PNG graph with two panels, one per estimation method:
+  * a PNG graph with four panels:
 
-      Method 1 (battery % change):  each day, the drop in battery % between
-          the morning (post_charge) and evening (pre_charge) samples is
-          compared with the distance driven that day:
-              full range (km) = distance / pct_drop * 100
+      Method 1 (battery % change vs distance driven):
+          full range (km) = distance / pct_drop * 100
+          Shows the daily spot estimate, a rolling average and a planning
+          range, plus the method 2 rolling average as a faint comparison line.
 
-      Method 2 (kWh used):  the vehicle-reported energy use for the day is
-          compared with the distance driven, and scaled by the usable
-          battery capacity (from config.toml / the API, see kia_common):
-              full range (km) = distance / (kwh_used * correction) * capacity_kwh
+      Method 2 (kWh used x battery capacity):
+          full range (km) = distance / (kwh_used * correction) * capacity_kwh
           ``correction`` is [analysis].api_energy_correction ("auto" by
           default): the car's energy meter reports motor-side energy and
           omits drivetrain losses, so its kWh explain only ~79% of the
           battery energy implied by the % drop (see energy_accounting).
+          Shows the daily spot estimate, rolling average and planning range,
+          plus the method 1 rolling average as a faint comparison line.
+          The method 1 and method 2 panels share a common y-axis range so
+          they can be compared directly.
 
-    Each panel shows the daily spot estimate, a rolling average over the
-    previous N days (default 7), and a "planning range" line: the rolling
+      Daily distance travelled:  the per-day distance from the API's daily
+          stats, in the reporting units.
+
+      Method 1 / Method 2 range ratio:  method 1 estimate divided by method
+          2 estimate for each day where both exist, showing how the two
+          methods' estimates vary relative to one another.
+
+    Each method panel shows the daily spot estimate, a rolling average over
+    the previous N days (default 7), and a "planning range" line: the rolling
     average scaled to the usable state-of-charge window, i.e. assuming the
     battery is only run from plan_max_pct down to plan_min_pct
     (default 100% -> 20%, a factor of 0.8).
@@ -60,6 +69,7 @@ from kia_common import logger
 COLOR_SPOT = "#9aa5b1"      # daily spot estimates (thin, grey-blue)
 COLOR_ROLLING = "#1f77b4"   # rolling average (solid blue)
 COLOR_PLANNING = "#e67e22"  # planning range (dashed orange)
+COLOR_COMPARE = "#9ca3af"   # faint comparison line: the other method's result
 
 # A charge ending more than this long after the morning sample counts as a
 # mid-day top-up.  Duplicate records of the SAME overnight charge (the
@@ -489,7 +499,8 @@ def resolve_kwh_correction(
 
 
 def rolling_average(
-    series: list[tuple[date, float]], window_days: int
+    series: list[tuple[date, float]], window_days: int,
+    weight_map: dict[date, float] | None = None,
 ) -> list[tuple[date, float]]:
     """Compute a rolling mean of a dated value series.
 
@@ -498,6 +509,21 @@ def rolling_average(
     calendar date between the first and last input date where the window
     [date - window_days + 1, date] contains at least one value, so the
     plotted line stays continuous across days without estimates.
+
+    This computes a *time-based* rolling average: each point's value is the
+    mean of all estimates in the [date - window_days + 1, date] window,
+    regardless of how many estimates that includes or how they're spaced.
+    Days with no estimates do not affect the calculation; the line stays
+    continuous as long as there is at least one estimate within the window.
+    This handles sparse data (multiple-day gaps) naturally: the rolling
+    average includes whatever estimates are available and smooths across
+    missing days.
+
+    If *weight_map* is provided, each value is weighted by the corresponding
+    weight (e.g. daily driving distance).  The weighted mean is
+    ``sum(value * weight) / sum(weight)`` for all values in the window.
+    Weights are looked up from *weight_map* by date; missing dates default
+    to a weight of 1.0 (simple unweighted mean).
     """
     if not series:
         return []
@@ -506,10 +532,27 @@ def rolling_average(
     result: list[tuple[date, float]] = []
     day = first
     while day <= last:
-        window = [value for value_date, value in series
-                  if day - span <= value_date <= day]
-        if window:
-            result.append((day, sum(window) / len(window)))
+        # Collect (date, value) pairs in the window; extract just the values
+        # for the unweighted mean, but keep pairs for weighted computation.
+        window_pairs: list[tuple[date, float]] = [
+            (value_date, value) for value_date, value in series
+            if day - span <= value_date <= day
+        ]
+        if window_pairs:
+            window_values = [v for _, v in window_pairs]
+            if weight_map:
+                weighted_sum = 0.0
+                weight_total = 0.0
+                for value_date, value in window_pairs:
+                    weight = weight_map.get(value_date, 1.0)
+                    weighted_sum += value * weight
+                    weight_total += weight
+                if weight_total > 0:
+                    result.append((day, weighted_sum / weight_total))
+                else:
+                    result.append((day, sum(window_values) / len(window_values)))
+            else:
+                result.append((day, sum(window_values) / len(window_values)))
         day += timedelta(days=1)
     return result
 
@@ -547,24 +590,25 @@ def output_units(config: dict, override: str | None = None) -> tuple[str, float]
 
 def make_graph(
     output_path: Path,
-    panels: list[tuple[str, list, list, list]],
-    window_days: int,
-    plan_max_pct: float,
-    plan_min_pct: float,
+    panels: list[dict],
     vehicle_name: str,
     show: bool = False,
     unit_label: str = "km",
+    share_y_groups: list[list[int]] | None = None,
 ) -> None:
-    """Render the two-panel range graph and save it as a PNG file.
+    """Render the range graph (one panel per metric) and save it as a PNG.
 
-    Interface: takes the output Path, a list of panels where each panel is
-    (title, spot_series, rolling_series, planning_series) of (date, value)
-    tuples, the rolling window size and planning SOC limits (for legend
-    labels), the vehicle name (figure title), ``show`` to also display
-    the figure interactively (requires a desktop session) and
-    ``unit_label`` ("km"/"mi") for the y-axis labels; the series values
-    must already be in that unit.  Uses the non-interactive Agg backend
-    unless ``show`` is set, so it is safe to run headless on a server.
+    Interface: takes the output Path, a list of panels where each panel is a
+    dict with ``title`` (subplot title), ``ylabel`` (y-axis label; defaults to
+    "Estimated range (unit)") and ``lines`` (a list of
+    ``(label, xs, ys, style_kwargs)`` tuples, where ``xs``/``ys`` are parallel
+    lists of dates and values), the vehicle name (figure title), ``show`` to
+    also display the figure interactively (requires a desktop session) and
+    ``unit_label`` ("km"/"mi") for the default y-axis label; series values must
+    already be in that unit.  ``share_y_groups`` is a list of panel-index
+    groups that are given a common y-axis range, so the two method panels can
+    be compared directly.  Uses the non-interactive Agg backend unless
+    ``show`` is set, so it is safe to run headless on a server.
     """
     import matplotlib
 
@@ -572,37 +616,46 @@ def make_graph(
         matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
+    n = len(panels)
     fig, axes = plt.subplots(
-        2, 1, figsize=(12, 8.5), sharex=True, constrained_layout=True
+        n, 1, figsize=(12, 2.9 * n + 1.0), sharex=True, constrained_layout=True
     )
-    planning_label = (
-        f"Planning range ({plan_max_pct:g}%\u2192{plan_min_pct:g}%)"
-    )
-    for ax, (title, spot, rolling, planning) in zip(axes, panels):
-        if spot or rolling or planning:
-            if spot:
-                ax.plot([d for d, _ in spot], [v for _, v in spot],
-                        color=COLOR_SPOT, marker=".", markersize=5,
-                        linewidth=0.8, label="Daily estimate")
-            if rolling:
-                ax.plot([d for d, _ in rolling], [v for _, v in rolling],
-                        color=COLOR_ROLLING, linewidth=2.2,
-                        label=f"{window_days}-day rolling average")
-            if planning:
-                ax.plot([d for d, _ in planning], [v for _, v in planning],
-                        color=COLOR_PLANNING, linewidth=2.2, linestyle="--",
-                        label=planning_label)
-            ax.legend(loc="best", fontsize=9)
+    if n == 1:
+        axes = [axes]
+
+    # Give the nominated panel groups a common y-axis range so they can be
+    # compared directly (used for the two method panels).
+    for group in (share_y_groups or []):
+        values = [
+            value
+            for idx in group
+            for (_label, _xs, ys, _kw) in panels[idx]["lines"]
+            for value in ys
+        ]
+        if values:
+            lo, hi = min(values), max(values)
+            pad = (hi - lo) * 0.05 if hi > lo else max(abs(hi) * 0.05, 1.0)
+            for idx in group:
+                axes[idx].set_ylim(lo - pad, hi + pad)
+
+    for ax, panel in zip(axes, panels):
+        has_data = False
+        for label, xs, ys, kw in panel["lines"]:
+            if xs and ys:
+                ax.plot(xs, ys, label=label, **kw)
+                has_data = True
+        ax.set_title(panel["title"], fontsize=11)
+        ax.set_ylabel(
+            panel.get("ylabel") or f"Estimated range ({unit_label})"
+        )
+        if has_data:
+            ax.legend(loc="best", fontsize=8)
         else:
-            # Panel with no estimates yet (typical for method 1 until the
-            # first morning+evening sample pair exists): annotate instead
-            # of showing a meaningless empty axis.
+            # Panel with no estimates yet: annotate instead of an empty axis.
             ax.text(0.5, 0.5, "No usable estimates yet",
                     transform=ax.transAxes, ha="center", va="center",
                     fontsize=11, color="#666666")
             ax.set_yticks([])
-        ax.set_title(title, fontsize=11)
-        ax.set_ylabel(f"Estimated range ({unit_label})")
         ax.grid(True, alpha=0.3)
     axes[-1].set_xlabel("Date")
     fig.suptitle(
@@ -811,8 +864,14 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
-    rolling_pct = rolling_average(series["range_pct"], window_days)
-    rolling_kwh = rolling_average(series["range_kwh"], window_days)
+    # Build a weight map: date -> daily driving distance (km).
+    # Days with more driving km get more influence on the rolling average.
+    weight_map: dict[date, float] = {}
+    for d, dist in series["distance"]:
+        weight_map[d] = dist
+
+    rolling_pct = rolling_average(series["range_pct"], window_days, weight_map)
+    rolling_kwh = rolling_average(series["range_kwh"], window_days, weight_map)
     planning_pct = scale_series(rolling_pct, plan_factor)
     planning_kwh = scale_series(rolling_kwh, plan_factor)
 
@@ -826,27 +885,115 @@ def main(argv: list[str] | None = None) -> int:
         rolling_kwh = scale_series(rolling_kwh, unit_factor)
         planning_pct = scale_series(planning_pct, unit_factor)
         planning_kwh = scale_series(planning_kwh, unit_factor)
+    # Distance is stored in km; convert it to the reporting units too.
+    series["distance"] = scale_series(series["distance"], unit_factor)
+
+    # Ratio of method 1 to method 2 range, per day where both exist.
+    pct_by_date = dict(series["range_pct"])
+    kwh_by_date = dict(series["range_kwh"])
+    ratio_series = [
+        (day, pct_by_date[day] / kwh_by_date[day])
+        for day in sorted(set(pct_by_date) & set(kwh_by_date))
+        if kwh_by_date[day]
+    ]
 
     vehicle_name = next(
         (s["vehicle_name"] for s in samples if s["vehicle_name"]), "Kia EV"
     )
+    method2_title = (
+        "Method 2: reported kWh used x battery capacity "
+        f"(default: {capacity_desc}"
+        + (f", API kWh x{kwh_correction:.2f}" if kwh_correction != 1.0 else "") + ")"
+    )
+    plan_max_pct = float(config["analysis"]["plan_max_pct"])
+    plan_min_pct = float(config["analysis"]["plan_min_pct"])
+    planning_label = (
+        f"Planning range ({plan_max_pct:g}%\u2192{plan_min_pct:g}%)"
+    )
+
+    def panel_lines(spot, rolling, planning, compare, compare_label):
+        """Build the (label, xs, ys, kwargs) line list for a method panel."""
+        lines: list[tuple[str, list, list, dict]] = []
+        if spot:
+            lines.append((
+                "Daily estimate",
+                [d for d, _ in spot], [v for _, v in spot],
+                {"color": COLOR_SPOT, "marker": ".", "markersize": 5,
+                 "linewidth": 0.8},
+            ))
+        if rolling:
+            lines.append((
+                f"{window_days}-day rolling average",
+                [d for d, _ in rolling], [v for _, v in rolling],
+                {"color": COLOR_ROLLING, "linewidth": 2.2},
+            ))
+        if planning:
+            lines.append((
+                planning_label,
+                [d for d, _ in planning], [v for _, v in planning],
+                {"color": COLOR_PLANNING, "linewidth": 2.2,
+                 "linestyle": "--"},
+            ))
+        if compare:
+            lines.append((
+                compare_label,
+                [d for d, _ in compare], [v for _, v in compare],
+                {"color": COLOR_COMPARE, "linewidth": 1.4, "linestyle": ":",
+                 "alpha": 0.4},
+            ))
+        return lines
+
+    panels = [
+        {
+            "title": "Method 1: battery % change vs distance driven",
+            "ylabel": f"Estimated range ({unit_label})",
+            "lines": panel_lines(
+                series["range_pct"], rolling_pct, planning_pct,
+                rolling_kwh, "Method 2 rolling avg (comparison)",
+            ),
+        },
+        {
+            "title": method2_title,
+            "ylabel": f"Estimated range ({unit_label})",
+            "lines": panel_lines(
+                series["range_kwh"], rolling_kwh, planning_kwh,
+                rolling_pct, "Method 1 rolling avg (comparison)",
+            ),
+        },
+        {
+            "title": "Daily distance travelled",
+            "ylabel": f"Distance ({unit_label}/day)",
+            "lines": [
+                (
+                    "Daily distance",
+                    [d for d, _ in series["distance"]],
+                    [v for _, v in series["distance"]],
+                    {"color": COLOR_ROLLING, "marker": ".", "markersize": 4,
+                     "linewidth": 1.0, "alpha": 0.85},
+                )
+            ],
+        },
+        {
+            "title": "Method 1 / Method 2 range ratio",
+            "ylabel": "Ratio (M1 \u00f7 M2)",
+            "lines": [
+                (
+                    "M1 / M2 ratio",
+                    [d for d, _ in ratio_series],
+                    [v for _, v in ratio_series],
+                    {"color": "#2ecc71", "marker": ".", "markersize": 4,
+                     "linewidth": 1.2},
+                )
+            ],
+        },
+    ]
     make_graph(
         graph_path,
-        panels=[
-            ("Method 1: battery % change vs distance driven",
-             series["range_pct"], rolling_pct, planning_pct),
-            ("Method 2: reported kWh used x battery capacity "
-             f"(default: {capacity_desc}"
-             + (f", API kWh x{kwh_correction:.2f}" if kwh_correction != 1.0
-                else "") + ")",
-             series["range_kwh"], rolling_kwh, planning_kwh),
-        ],
-        window_days=window_days,
-        plan_max_pct=float(config["analysis"]["plan_max_pct"]),
-        plan_min_pct=float(config["analysis"]["plan_min_pct"]),
+        panels,
         vehicle_name=vehicle_name,
         show=args.show,
         unit_label=unit_label,
+        share_y_groups=[[0, 1]],
     )
     print_summary(records, series, skipped, rolling_pct, rolling_kwh,
                   window_days, plan_factor, unit_label, unit_factor,
