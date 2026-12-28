@@ -18,6 +18,11 @@ samples_file = "samples.csv"       # one appended row per collect.py run
 daily_file = "daily.csv"           # per-day driving stats, refreshed on every run
 graph_file = "range_analysis.png"  # written by analyze.py
 
+# Push event retention: push_events.jsonl (raw MQTT push deliveries, ~15 KB
+# each) rolls over at local midnight into push_events-YYYY-MM-DD.jsonl.gz.
+# Rotated days older than this many days are deleted.
+event_retention_days = 30
+
 [battery]
 # Usable battery capacity in kWh - used to convert "kWh used per day" into a
 # range estimate.  Also the fallback / sanity reference for the API-reported

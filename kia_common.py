@@ -61,6 +61,10 @@ DEFAULTS: dict = {
         "samples_file": "samples.csv",
         "daily_file": "daily.csv",
         "graph_file": "range_analysis.png",
+        # Push event retention: push_events.jsonl rolls over at local
+        # midnight into push_events-YYYY-MM-DD.jsonl.gz; rotated days older
+        # than this many days are deleted.  None keeps them forever.
+        "event_retention_days": 30,
     },
     "battery": {
         "capacity_kwh": 71.2,

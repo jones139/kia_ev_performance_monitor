@@ -53,12 +53,15 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import gzip
 import json
 import logging
+import shutil
 import threading
 import time
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timedelta
+from datetime import date as date_type
 from pathlib import Path
 
 import kia_common
@@ -79,26 +82,37 @@ class DeliveryCapture:
     JSON line per delivery and may be called from any thread (paho
     deliveries run on the network thread).  describe() summarises what
     was recorded, for printing on exit.
+
+    Retention: the raw log grows ~15 KB per delivery, so the file rolls
+    over at local midnight.  On the first record of a new day the
+    finished file is gzipped to ``<stem>-YYYY-MM-DD.jsonl.gz`` (the date
+    being the day it covers) and a fresh empty log is started.  After
+    each rollover - and once at startup - rotated days older than
+    ``retention_days`` are deleted (``None`` keeps them forever).
     """
 
-    def __init__(self, path: Path, tz):
+    def __init__(self, path: Path, tz, retention_days: int | None = 30):
         self._path = path
         self._tz = tz
+        self._retention_days = retention_days
         self._lock = threading.Lock()
         self._total = 0
         self._bytes = 0
+        self._rotations = 0
         self._by_type: Counter[tuple[str, str] | None] = Counter()
+        self._current_day: date_type | None = None
         self._path.parent.mkdir(parents=True, exist_ok=True)
         self._handle = open(self._path, "a", encoding="utf-8")
+        with self._lock:
+            self._sweep_retention(datetime.now(self._tz).date())
 
     def record(self, topic: str, payload: bytes, message) -> None:
         """Append one delivery record; safe to call from any thread."""
         ts = time.time()
+        now = datetime.fromtimestamp(ts, self._tz)
         record = {
             "ts": ts,
-            "local": datetime.fromtimestamp(ts, self._tz).isoformat(
-                timespec="milliseconds"
-            ),
+            "local": now.isoformat(timespec="milliseconds"),
             "topic": topic,
             "bytes": payload.hex(),
             "parsed": (
@@ -107,6 +121,7 @@ class DeliveryCapture:
         }
         line = json.dumps(record, ensure_ascii=False)
         with self._lock:
+            self._maybe_rotate(now)
             self._handle.write(line + "\n")
             self._handle.flush()
             self._total += 1
@@ -116,6 +131,66 @@ class DeliveryCapture:
             else:
                 self._by_type[(message.topic_group, message.topic_type)] += 1
 
+    def _maybe_rotate(self, now: datetime) -> None:
+        """Gzip and reset the log when the local day changes.
+
+        Must be called with ``self._lock`` held.  The finished file is
+        named after the day it *covers* (the day we last recorded on),
+        not the new day.
+        """
+        day = now.date()
+        if self._current_day is None:
+            self._current_day = day
+            return
+        if day == self._current_day:
+            return
+        finished_day = self._current_day
+        self._current_day = day
+        self._handle.close()
+        gz_path = self._path.with_name(
+            f"{self._path.stem}-{finished_day.isoformat()}.jsonl.gz"
+        )
+        with open(self._path, "rb") as raw_file:
+            with gzip.GzipFile(gz_path, "wb") as gz_file:
+                shutil.copyfileobj(raw_file, gz_file)
+        self._path.unlink()
+        self._handle = open(self._path, "a", encoding="utf-8")
+        self._rotations += 1
+        logger.info(
+            "Rolled over %s -> %s (%d total)", self._path.name, gz_path.name,
+            self._rotations,
+        )
+        self._sweep_retention(day)
+
+    def _sweep_retention(self, today) -> None:
+        """Delete rotated .gz files older than the retention window.
+
+        Must be called with ``self._lock`` held.  ``today`` is a date
+        object.  A file covering day D is kept while
+        ``today - D <= retention_days``.
+        """
+        if not self._retention_days or self._retention_days <= 0:
+            return
+        cutoff = today - timedelta(days=self._retention_days)
+        pattern = f"{self._path.stem}-*.jsonl.gz"
+        for gz_path in sorted(self._path.parent.glob(pattern)):
+            stem = gz_path.name[len(self._path.stem) + 1:-len(".jsonl.gz")]
+            try:
+                day = datetime.strptime(stem, "%Y-%m-%d").date()
+            except ValueError:
+                continue  # not one of ours
+            if day < cutoff:
+                try:
+                    gz_path.unlink()
+                    logger.info(
+                        "Retention: deleted %s (day %s older than %d days)",
+                        gz_path.name, day.isoformat(), self._retention_days,
+                    )
+                except OSError as exc:
+                    logger.warning(
+                        "Retention: could not delete %s: %s", gz_path, exc
+                    )
+
     def close(self) -> None:
         with self._lock:
             self._handle.close()
@@ -123,8 +198,11 @@ class DeliveryCapture:
     def describe(self) -> str:
         """Human-readable summary of the recorded deliveries."""
         with self._lock:
-            total, size, by_type = self._total, self._bytes, dict(self._by_type)
+            total, size = self._total, self._bytes
+            rotations, by_type = self._rotations, dict(self._by_type)
         parts = [f"{total} deliveries, {size} payload bytes"]
+        if rotations:
+            parts.append(f"{rotations} daily rollovers")
         if by_type:
             details = ", ".join(
                 f"{key if key else 'unparsed'}: {count}"
@@ -244,7 +322,11 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 1
 
-        capture = DeliveryCapture(output_path, local_timezone)
+        capture = DeliveryCapture(
+            output_path,
+            local_timezone,
+            retention_days=config["paths"]["event_retention_days"],
+        )
         install_capture_hook(vm, capture)
 
         # Log push connection state changes so gaps in the capture are

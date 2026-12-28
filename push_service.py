@@ -434,7 +434,11 @@ def build_service(args, credentials: dict, config: dict, vm, vehicle,
     watcher = ChargingWatcher(
         vehicle, sessions_path, capacity_kwh=capacity_kwh
     )
-    capture = DeliveryCapture(events_path, tz=kia_common.get_timezone(config))
+    capture = DeliveryCapture(
+        events_path,
+        tz=kia_common.get_timezone(config),
+        retention_days=config["paths"]["event_retention_days"],
+    )
 
     def on_vss_delivery(topic: str, message) -> None:
         """Hook callback: feed VSS CarStatus.Status deliveries to watcher.
