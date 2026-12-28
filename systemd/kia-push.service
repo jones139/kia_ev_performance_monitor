@@ -1,0 +1,18 @@
+[Unit]
+Description=Kia MQTT push charging-event capture service
+# NOTE: only ONE process may hold the push connection at a time. The
+# cached device_id in credentials.token.json makes device/register
+# return the same MQTT clientId, so a second concurrent client kicks
+# the first off (rc=128 ping-pong). Do NOT run push_capture.py or a
+# manual push_service.py while this unit is active. collect.py's REST
+# polling is unaffected and may run alongside.
+
+[Service]
+Type=simple
+WorkingDirectory=/home/graham/kia
+ExecStart=/home/graham/kia/venv/bin/python /home/graham/kia/push_service.py
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=default.target

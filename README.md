@@ -1,7 +1,10 @@
 # Kia EV daily data collector & range analyser
 
 Collects battery level and driving data from the Kia Connect API twice a
-day, and analyses it to estimate the vehicle's range over time.
+day, and analyses it to estimate the vehicle's range over time. An
+optional continuous MQTT push service also captures charging sessions as
+they happen — including charging away from home, which the twice-daily
+snapshots miss (see "Charging-event push service").
 
 Built around `info.py` (the original API example). Python 3.11+ required
 (uses the standard-library `tomllib`); tested with the `venv` in this
@@ -12,6 +15,8 @@ folder.
 | File | Purpose |
 |---|---|
 | `collect.py` | Run twice a day (cron). Records a battery-level snapshot and refreshes per-day driving stats. |
+| `push_service.py` | Continuous charging-event capture over Kia's MQTT push stream, run as a systemd user service. Catches charging that happens away from home between snapshots. See "Charging-event push service" below. |
+| `push_capture.py` | Reusable hook that logs every raw MQTT push delivery (JSONL). Used by `push_service.py`; also runnable standalone for diagnostics. |
 | `analyze.py` | Run any time. Computes range estimates, prints a summary and writes the range graph. |
 | `publish.py` | Run after `analyze.py`. Builds a small static website (summary page + graph + CSV downloads) in an output folder ready to upload. |
 | `kia_common.py` | Shared helpers (config/credentials loading, API connection, battery-capacity resolution). |
@@ -21,6 +26,8 @@ folder.
 | `credentials.example.json` | Template for the credentials file. |
 | `data/samples.csv` | One appended row per `collect.py` run (timestamp, sample type, battery %, odometer, capacity used). |
 | `data/daily.csv` | Per-calendar-day driving stats from the API (distance, kWh used + breakdown), refreshed on every run. |
+| `data/push_events.jsonl` | One JSON line per raw MQTT push delivery (topic, hex payload, parsed fields), appended by the push service as events arrive. |
+| `data/charging_sessions.csv` | Charging sessions detected from the push stream: start/end rows with SoC gain, energy added, peak power and duration. |
 | `data/range_analysis.png` | The range graph produced by `analyze.py`. |
 | `publish/` | Generated static website (`index.html`, graph, CSV copies) — upload this folder. Not committed. |
 | `one_off/import_manual_charges.py` | One-off (re-runnable) converter: pre-populates the CSVs from the manual charging spreadsheet `PV5_Efficiency.xlsx`. |
@@ -59,9 +66,95 @@ Run the collector just **before** the overnight charge starts and just
 50 6  * * * cd /home/graham/kia && venv/bin/python publish.py >> data/publish.log 2>&1
 ```
 
-(Install with `crontab -e`. Passing `--sample-type` explicitly makes the
-labelling independent of the run time; omit it and the script infers the
-type from the local hour vs `[schedule].morning_cutoff_hour`.)
+(Install with `crontab -e` — **no crontab exists on this machine yet**, so
+this is a to-do for production. Passing `--sample-type` explicitly makes
+the labelling independent of the run time; omit it and the script infers
+the type from the local hour vs `[schedule].morning_cutoff_hour`.)
+
+The twice-daily snapshots miss charging that happens **away from home**
+while the car is driven (the overnight charge becomes invisible). The
+push service below closes that gap; keep the cron jobs as a complementary
+time-based record — they are cheap (one cached-token REST call each).
+
+## Charging-event push service
+
+`push_service.py` holds a continuous MQTT connection to Kia's EU/CCI
+(Service Hub) push endpoint. The hub delivers vehicle status the moment it
+changes — wherever the car is — so charging sessions are captured as they
+happen, not just at snapshot times. It complements, and does not replace,
+the cron samples above.
+
+How it works:
+
+* Connects like `collect.py` (cached token, automatic re-login) but forces
+  API region 9 (Europe/CCI) **at runtime** — push only exists on that
+  region — so `credentials.json` (region 1) is never modified.
+* Subscribes the vehicle's push topics and captures every raw VSS
+  delivery to `data/push_events.jsonl` via the hook in `push_capture.py`
+  (the installed library discards the payload; nothing in it is modified).
+* Detects charging sessions — `RealTimePower >= 0.5 kW`, or SoC rising by
+  more than 0.05 % between pushes as a trickle-charge fallback — and
+  appends start/end rows (SoC gain, energy, peak power, duration) to
+  `data/charging_sessions.csv`.
+* Falls back to a cached REST poll every 15 minutes (and on push
+  disconnect) so snapshots never stall; this stays well inside the API's
+  ToS-safe call limits. `collect.py`'s own cron runs are unaffected.
+
+**Only one process may hold the push connection at a time.** The cached
+`device_id` in `credentials.token.json` makes the broker return the same
+MQTT `clientId`, so a second concurrent client kicks the first off
+(endless reconnect ping-pong, rc=128). Never run `push_capture.py` or a
+manual `push_service.py` while the service is active.
+
+### Installing the service (systemd user unit)
+
+Deploy on each machine that should run it (production included):
+
+1. Install the unit file, kept in the repo at `systemd/kia-push.service`:
+
+   ```bash
+   mkdir -p ~/.config/systemd/user
+   cp systemd/kia-push.service ~/.config/systemd/user/
+   ```
+
+2. Let systemd run it after logout/reboot (linger) and start it now:
+
+   ```bash
+   loginctl enable-linger $USER
+   systemctl --user daemon-reload
+   systemctl --user enable --now kia-push.service
+   ```
+
+   Stop it the normal way with `systemctl --user stop kia-push.service`
+   (SIGTERM is handled cleanly — the broker disconnect happens in the
+   normal shutdown path).
+
+3. Verify:
+
+   ```bash
+   systemctl --user status kia-push.service          # active (running)
+   journalctl --user -u kia-push.service -f          # connect / poll / session logs
+   tail -n 5 data/push_events.jsonl                  # raw deliveries landing
+   ```
+
+   Push deliveries arrive **only on state change** — a silent
+   `push_events.jsonl` while the car sits idle is expected, not a
+   failure. The journal shows a connection line plus a cached-state poll
+   every 15 minutes.
+
+### Testing without the service
+
+```bash
+venv/bin/python push_service.py --duration 300      # run 5 min, then exit
+venv/bin/python push_service.py --no-fallback       # pure push, no REST polling
+venv/bin/python push_service.py --poll-interval-minutes 5
+venv/bin/python push_capture.py                     # raw-delivery capture only
+```
+
+All flags of `push_service.py`: `--config`, `--credentials` (same as
+`collect.py`), `--duration` (seconds; 0 = run until stopped),
+`--poll-interval-minutes` (default 15), `--no-fallback`, `--region`
+(default 9; the credentials file's region is overridden at runtime only).
 
 ## Pre-populating from the manual charging log (one-off)
 
@@ -319,4 +412,10 @@ venv/bin/python analyze.py --window 14 --show    # custom window, display graph
 venv/bin/python analyze.py --capacity-kwh 68     # test a different capacity
 venv/bin/python analyze.py --units miles         # report in miles for this run
 venv/bin/python publish.py                       # build the static website in publish/
+venv/bin/python push_service.py --duration 300   # run the push service for 5 min and exit
+venv/bin/python push_capture.py                  # log raw MQTT push deliveries only
 ```
+
+(`push_service.py` / `push_capture.py` must not run while the
+`kia-push.service` unit is active — see the one-push-client warning in
+"Charging-event push service".)
