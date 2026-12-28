@@ -2,7 +2,8 @@
 """Analyse collected Kia EV data and graph the estimated vehicle range.
 
 Reads the CSV files written by collect.py (data/samples.csv and
-data/daily.csv) and produces:
+data/daily.csv) plus, optionally, the charging sessions captured by
+push_service.py (data/charging_sessions.csv), and produces:
 
   * a printed summary: latest spot estimates, rolling averages, planning
     ranges, period totals, an "implied battery capacity" diagnostic, and an
@@ -43,12 +44,17 @@ data/daily.csv) and produces:
 Days are only used for an estimate when they pass sanity thresholds from
 config.toml [analysis] (minimum distance, minimum % drop, minimum kWh),
 which filters out noise from days with little or no driving, and from days
-when the car was charged during the day.
+when the car was charged during the day.  For such days the charging
+sessions captured by push_service.py are used to subtract the daytime
+charging from the battery-% drop before applying the same thresholds, so
+a day with a mid-day charge is only skipped when no session data is
+available to correct it.
 
 Command line interface:
     analyze.py [--config FILE] [--data-dir DIR] [--samples FILE]
-               [--daily FILE] [--output FILE.png] [--window DAYS]
-               [--capacity-kwh KWH] [--units {km,miles}] [--show]
+               [--daily FILE] [--sessions FILE] [--output FILE.png]
+               [--window DAYS] [--capacity-kwh KWH]
+               [--units {km,miles}] [--show]
 """
 
 from __future__ import annotations
@@ -90,6 +96,9 @@ class DayRecord:
     ``charged_during_day`` is True when the car charged again between the
     morning and evening samples, which makes that day's % drop an
     understatement of consumption (the top-up refilled part of it);
+    ``sessions_pct_added`` is the total SoC % gained from charging sessions
+    overlapping this day's driving window (0.0 when no sessions file exists
+    or no sessions overlap);
     ``distance_km`` / ``kwh_used`` are the API's per-day driving stats
     (None when the day is absent from daily.csv); ``distance_range_km``
     is the spreadsheet import's period-consistent distance share for the
@@ -104,6 +113,7 @@ class DayRecord:
     pct_end: float | None = None
     pair_measured: bool = False
     charged_during_day: bool = False
+    sessions_pct_added: float = 0.0
     distance_km: float | None = None
     distance_range_km: float | None = None
     kwh_used: float | None = None
@@ -192,6 +202,48 @@ def load_daily(path: Path) -> dict[date, dict]:
     return daily
 
 
+def load_sessions(path: Path) -> list[dict]:
+    """Load charging_sessions.csv into a list of session dicts.
+
+    Interface: takes the Path to charging_sessions.csv (may not exist yet)
+    and returns a list of parsed session dicts, each containing:
+    start_utc (datetime), end_utc (datetime), soc_gain_pct (float),
+    energy_kwh (float).  Only rows with status == "end" are included;
+    malformed rows are skipped with a warning.
+    """
+    sessions: list[dict] = []
+    if not path.exists():
+        return sessions
+    with open(path, "r", newline="", encoding="utf-8") as handle:
+        for line_no, row in enumerate(csv.DictReader(handle), start=2):
+            if row.get("status") != "end":
+                continue
+            try:
+                start_utc = datetime.fromisoformat(row["start_utc"])
+                end_utc = datetime.fromisoformat(row["end_utc"])
+            except (KeyError, ValueError) as error:
+                logger.warning("Skipping malformed session row %d in %s (%s)",
+                               line_no, path, error)
+                continue
+            soc_gain = _to_float(row.get("soc_gain_pct"))
+            energy_kwh = _to_float(row.get("energy_kwh"))
+            if soc_gain is None or energy_kwh is None:
+                logger.warning("Skipping malformed session row %d in %s "
+                               "(missing or non-numeric gain)", line_no, path)
+                continue
+            if soc_gain <= 0 or energy_kwh <= 0:
+                logger.debug("Skipping session row %d: non-positive gain",
+                             line_no)
+                continue
+            sessions.append({
+                "start_utc": start_utc,
+                "end_utc": end_utc,
+                "soc_gain_pct": soc_gain,
+                "energy_kwh": energy_kwh,
+            })
+    return sessions
+
+
 def _capacity_on(day: date, capacity_points: list[tuple[date, float]],
                  default: float) -> float:
     """Return the battery capacity in effect on a given date.
@@ -213,15 +265,16 @@ def _capacity_on(day: date, capacity_points: list[tuple[date, float]],
 def build_day_records(
     samples: list[dict],
     daily: dict[date, dict],
+    sessions: list[dict],
     config: dict,
     default_capacity: float,
 ) -> list[DayRecord]:
-    """Combine samples and daily stats into one DayRecord per calendar day.
+    """Combine samples, daily stats and sessions into one DayRecord per calendar day.
 
     Interface: takes the parsed samples (load_samples), parsed daily stats
-    (load_daily), the config dict and the fallback capacity in kWh.
-    Returns DayRecords sorted by date covering every date present in
-    either source.
+    (load_daily), parsed charging sessions (load_sessions), the config dict
+    and the fallback capacity in kWh.  Returns DayRecords sorted by date
+    covering every date present in either data source.
 
     Pairing rules: ``pct_start`` is the battery % of the FIRST post_charge
     sample of the day (just after the overnight charge finished) and
@@ -229,8 +282,11 @@ def build_day_records(
     that morning sample (just before the next charge starts); the time
     rule keeps days with a mid-day en-route charge from pairing the
     post-charge level with the pre-charge level of the same charge.
-    Per-day capacity is forward-filled from the capacities recorded by
-    collect.py, falling back to ``default_capacity``.
+    Sessions overlapping the day's driving window (morning post_charge
+    timestamp → evening pre_charge timestamp) are summed into
+    ``sessions_pct_added``; timestamps are normalized to local time before
+    comparison.  Per-day capacity is forward-filled from the capacities
+    recorded by collect.py, falling back to ``default_capacity``.
     """
     capacity_points = [
         (sample["date"], sample["capacity_kwh"])
@@ -263,12 +319,30 @@ def build_day_records(
             and sample["ts"] - morning_ts > MIDDAY_CHARGE_GAP
             for sample in day_samples
         )
+
+        # Find charging sessions overlapping the day's driving window
+        # (morning post_charge timestamp -> evening pre_charge timestamp).
+        sessions_pct_added = 0.0
+        if charged_during_day and morning_ts and evening:
+            evening_ts = evening[-1]["ts"]
+            # Normalize session timestamps to local time for comparison.
+            # Sessions that span midnight are handled by checking overlap
+            # with the full day's window.
+            for session in sessions:
+                # Convert session UTC timestamps to local time
+                session_start = session["start_utc"].astimezone()
+                session_end = session["end_utc"].astimezone()
+                # Check if session overlaps with [morning_ts, evening_ts]
+                if session_start < evening_ts and session_end > morning_ts:
+                    sessions_pct_added += session["soc_gain_pct"]
+
         records.append(DayRecord(
             date=day,
             pct_start=pct_start,
             pct_end=evening[-1]["battery_pct"] if evening else None,
             pair_measured=pair_measured,
             charged_during_day=charged_during_day,
+            sessions_pct_added=sessions_pct_added,
             distance_km=stats.get("distance_km"),
             distance_range_km=stats.get("distance_range_km"),
             kwh_used=stats.get("kwh_used"),
@@ -326,10 +400,18 @@ def estimate_series(
         if record.pct_start is not None and record.pct_end is not None:
             pct_delta = record.pct_start - record.pct_end
             if record.charged_during_day:
-                # A mid-day top-up refilled part of the drop, so the %-based
-                # estimate would read far too high; method 2 is unaffected.
-                skipped["charged_during_day"] += 1
-                pct_delta = None
+                # A mid-day top-up refilled part of the drop, so the raw
+                # %-delta understates consumption.  When sessions data
+                # covers the top-up, add the session charge back to the net
+                # SoC change to recover the true consumption; otherwise the
+                # %-based estimate would read far too high and the day is
+                # skipped as before.
+                corrected = pct_delta + record.sessions_pct_added
+                if corrected > 0:
+                    pct_delta = corrected
+                else:
+                    skipped["charged_during_day"] += 1
+                    pct_delta = None
         elif record.distance_km is not None:
             # A driving day with no morning/evening sample pair: the
             # %-based method cannot be applied.
@@ -791,15 +873,17 @@ def main(argv: list[str] | None = None) -> int:
     """Entry point: load collected data, analyse it and write the graph.
 
     Interface: takes optional argv (defaults to sys.argv[1:]); supports
-    --config, --data-dir, --samples, --daily, --output, --window,
-    --capacity-kwh and --show (see module docstring).  Returns 0 on
-    success, 1 when there is no data or not enough data to estimate range.
+    --config, --data-dir, --samples, --daily, --sessions, --output,
+    --window, --capacity-kwh and --show (see module docstring).  Returns 0
+    on success, 1 when there is no data or not enough data to estimate range.
     """
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--config", help="path to config.toml")
     parser.add_argument("--data-dir", help="override the data directory")
     parser.add_argument("--samples", help="override the samples CSV path")
     parser.add_argument("--daily", help="override the daily stats CSV path")
+    parser.add_argument("--sessions",
+                        help="override the charging sessions CSV path")
     parser.add_argument("--output", help="override the output PNG path")
     parser.add_argument("--window", type=int,
                         help="rolling-average window in days (default: config)")
@@ -819,15 +903,21 @@ def main(argv: list[str] | None = None) -> int:
     paths = kia_common.paths_from_config(config)
     samples_path = Path(args.samples) if args.samples else paths["samples"]
     daily_path = Path(args.daily) if args.daily else paths["daily"]
+    # Default matches push_service.py: charging_sessions.csv in the data dir.
+    sessions_path = Path(args.sessions) if args.sessions else (
+        paths["data_dir"] / "charging_sessions.csv")
     graph_path = Path(args.output) if args.output else paths["graph"]
     if args.data_dir and not (args.samples or args.daily):
         samples_path = Path(args.data_dir) / samples_path.name
         daily_path = Path(args.data_dir) / daily_path.name
+    if args.data_dir and not args.sessions:
+        sessions_path = Path(args.data_dir) / sessions_path.name
     if args.data_dir and not args.output:
         graph_path = Path(args.data_dir) / graph_path.name
 
     samples = load_samples(samples_path)
     daily = load_daily(daily_path)
+    sessions = load_sessions(sessions_path)
     if not samples and not daily:
         logger.error(
             "No data found (%s and %s missing or empty). Run collect.py first.",
@@ -847,7 +937,7 @@ def main(argv: list[str] | None = None) -> int:
     plan_factor = ((float(config["analysis"]["plan_max_pct"])
                     - float(config["analysis"]["plan_min_pct"])) / 100.0)
 
-    records = build_day_records(samples, daily, config, default_capacity)
+    records = build_day_records(samples, daily, sessions, config, default_capacity)
     if args.capacity_kwh is not None:
         # A CLI capacity override applies to EVERY day (including days with
         # a capacity recorded by collect.py), so "what-if" experiments
