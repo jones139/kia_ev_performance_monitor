@@ -421,21 +421,13 @@ def estimate_series(
             pct_delta = record.pct_start - record.pct_end
             if record.charged_during_day:
                 # A mid-day top-up refilled part of the drop, so the raw
-                # %-delta understates consumption.  When sessions data
-                # covers the top-up, add the session charge back to the net
-                # SoC change to recover the true consumption; with no
-                # session data the day is skipped rather than producing an
-                # inflated estimate from the uncorrected drop.
-                if record.sessions_pct_added <= 0:
-                    skipped["charged_during_day"] += 1
-                    pct_delta = None
-                else:
-                    corrected = pct_delta + record.sessions_pct_added
-                    if corrected > 0:
-                        pct_delta = corrected
-                    else:
-                        skipped["charged_during_day"] += 1
-                        pct_delta = None
+                # %-delta understates consumption.  Add the session charge
+                # back to the net SoC change to recover the true
+                # consumption.  Without session data the uncorrected drop
+                # is kept anyway; the sanity gates below (negative or too
+                # small) reject the day when it is implausible.
+                if record.sessions_pct_added > 0:
+                    pct_delta += record.sessions_pct_added
         elif record.distance_km is not None:
             # A driving day with no morning/evening sample pair: the
             # %-based method cannot be applied.
@@ -510,9 +502,10 @@ def energy_accounting(records: list[DayRecord]) -> dict:
         "gap_per_day" - gap_kwh / days, or None when there are no days
         "distance_km" - distance driven over the included days (km)
         "gap_per_100km" - gap_kwh per 100 km, or None when no distance
-    Days are excluded when the car charged during the day (the resulting
-    % drop understates consumption, which would bias the ratio upwards),
-    when the drop is zero/negative, and when either quantity is missing.
+    When the car charged during the day, the session's SoC gain is added
+    back to the raw drop so the day still counts; days are excluded when
+    the corrected drop is zero/negative, and when either quantity is
+    missing.
     Individual days can be misleading when the % drop was apportioned
     across a charge period, but sums over consecutive days reproduce the
     measured period totals, so the aggregate ratio is meaningful.  A ratio
@@ -524,15 +517,27 @@ def energy_accounting(records: list[DayRecord]) -> dict:
     no per-day component, i.e. a metering shortfall proportional to
     traction energy (drivetrain losses), not a parked drain.
     """
+    def corrected_drop(record: DayRecord) -> float | None:
+        """Raw %-drop plus any session charge added back on charging days.
+
+        Returns None when the record lacks a sample pair (so the day is
+        excluded from the accounting).
+        """
+        if record.pct_start is None or record.pct_end is None:
+            return None
+        drop = record.pct_start - record.pct_end
+        if record.charged_during_day and record.sessions_pct_added > 0:
+            drop += record.sessions_pct_added
+        return drop
+
     days = [
         record for record in records
         if (record.kwh_used is not None and record.capacity_kwh
-            and not record.charged_during_day
-            and record.pct_start is not None and record.pct_end is not None
-            and record.pct_start > record.pct_end)
+            and corrected_drop(record) is not None
+            and corrected_drop(record) > 0)
     ]
-    soc_kwh = sum((record.pct_start - record.pct_end) / 100.0
-                  * record.capacity_kwh for record in days)
+    soc_kwh = sum(corrected_drop(record) / 100.0 * record.capacity_kwh
+                  for record in days)
     api_kwh = sum(record.kwh_used for record in days)
     distance_km = sum(record.distance_km or 0.0 for record in days)
     ratio = api_kwh / soc_kwh if soc_kwh > 0 else None
@@ -636,9 +641,9 @@ def build_efficiency_series(
     leg's unit per percent, and month the leg's calendar month (used to
     colour-code the scatter by season), and
     ``skipped`` counts rejected legs by reason: missing_sample_pair
-    (no % pair), charged_during_day (mid-day top-up, raw drop
-    understates), pct_delta_too_small, usage_too_small (distance below
-    min_distance_km), implausible_estimate (outside the band).
+    (no % pair, or corrected drop non-positive), pct_delta_too_small,
+    usage_too_small (distance below min_distance_km), implausible_estimate
+    (outside the band).
     """
     analysis = config.get("analysis", {})
     min_pct_delta = float(analysis.get("min_pct_delta", 2.0))
@@ -648,7 +653,6 @@ def build_efficiency_series(
 
     skipped = {
         "missing_sample_pair": 0,
-        "charged_during_day": 0,
         "pct_delta_too_small": 0,
         "usage_too_small": 0,
         "implausible_estimate": 0,
@@ -664,14 +668,12 @@ def build_efficiency_series(
             skipped["missing_sample_pair"] += 1
             continue
 
-        if record.charged_during_day:
-            # A mid-day top-up refilled part of the drop, so the raw
-            # %-delta understates consumption; the session data that
-            # could correct it belongs to estimate_series, not here.
-            skipped["charged_during_day"] += 1
-            continue
-
         pct_drop = record.pct_start - record.pct_end
+        if record.charged_during_day and record.sessions_pct_added > 0:
+            # A mid-day top-up refilled part of the drop, so the raw
+            # %-delta understates consumption; add the session charge back
+            # to recover the true drop.
+            pct_drop += record.sessions_pct_added
         if pct_drop <= 0:
             # Battery rose between post and pre charge: not a driving leg.
             skipped["missing_sample_pair"] += 1

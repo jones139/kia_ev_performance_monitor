@@ -230,14 +230,41 @@ class EstimateSeriesTest(unittest.TestCase):
         self.assertEqual(len(self.series["distance"]), 6)
         self.assertEqual(len(self.series["kwh"]), 6)
 
-    def test_flagged_midday_charge_drops_method1_only(self):
-        """A flagged top-up invalidates the % estimate, not the kWh one."""
+    def test_flagged_midday_charge_days_are_included(self):
+        """A flagged top-up with session data is corrected, not rejected.
+
+        The raw drop (10%) understates consumption because the car
+        recharged mid-day; adding the session's SoC gain back gives the
+        corrected drop the estimate uses.
+        """
+        records = [record(0, pct_start=90.0, pct_end=80.0, distance_km=50.0,
+                          kwh_used=10.0, capacity_kwh=71.2,
+                          charged_during_day=True, sessions_pct_added=20.0)]
+        series, skipped = analyze.estimate_series(records, CONFIG)
+        # Corrected drop = 90 - 80 + 20 = 30% -> 100 * 50 / 30 km per %.
+        self.assertEqual(len(series["range_pct"]), 1)
+        self.assertAlmostEqual(dict(series["range_pct"])[D1],
+                               100.0 * 50.0 / 30.0, places=6)
+        self.assertEqual(series["range_kwh"], [(D1, 71.2 * 50.0 / 10.0)])
+        self.assertEqual(skipped["charged_during_day"], 0)
+
+    def test_flagged_midday_charge_without_session_data_keeps_raw_drop(self):
+        """Without session data the uncorrected drop is kept; the gates
+        reject it only when it is negative or too small."""
         records = [record(0, pct_start=90.0, pct_end=80.0, distance_km=50.0,
                           kwh_used=10.0, capacity_kwh=71.2,
                           charged_during_day=True)]
         series, skipped = analyze.estimate_series(records, CONFIG)
+        # Raw 10% drop still yields a plausible estimate (500 km).
+        self.assertEqual(series["range_pct"], [(D1, 500.0)])
+        self.assertEqual(skipped["charged_during_day"], 0)
+
+        # A negative raw drop with no session data is still rejected.
+        records = [record(0, pct_start=80.0, pct_end=85.0, distance_km=30.0,
+                          kwh_used=6.0, capacity_kwh=71.2,
+                          charged_during_day=True)]
+        series, skipped = analyze.estimate_series(records, CONFIG)
         self.assertEqual(series["range_pct"], [])
-        self.assertEqual(series["range_kwh"], [(D1, 71.2 * 50.0 / 10.0)])
         self.assertEqual(skipped["charged_during_day"], 1)
 
     def test_kwh_correction_scales_method2_only(self):
@@ -264,7 +291,8 @@ class BuildEfficiencySeriesTest(unittest.TestCase):
             record(1, pct_start=90.0, pct_end=89.0, distance_km=4.0),
             # % drop 1.0 < min_pct_delta (2.0)
             record(2, pct_start=80.0, pct_end=85.0, distance_km=30.0,
-                   charged_during_day=True),   # mid-day top-up
+                   charged_during_day=True),
+            # mid-day top-up without session data: corrected drop <= 0
             record(3, pct_start=90.0, pct_end=80.0, distance_km=0.5),
             # distance 0.5 < min_distance_km (1.0)
             record(4, distance_km=50.0),        # no % pair at all
@@ -297,12 +325,28 @@ class BuildEfficiencySeriesTest(unittest.TestCase):
     def test_skip_counters(self):
         """Every rejection rule must be counted exactly once here."""
         self.assertEqual(self.skipped, {
-            "missing_sample_pair": 4,
-            "charged_during_day": 1,
+            "missing_sample_pair": 5,   # records 2, 4, 5, 6, 7
             "pct_delta_too_small": 1,
             "usage_too_small": 1,
             "implausible_estimate": 1,
         })
+
+    def test_flagged_midday_charge_days_are_included(self):
+        """A flagged top-up with session data is corrected, not skipped.
+
+        The raw drop (5%) understates consumption because the car
+        recharged mid-day; adding the session's SoC gain back gives the
+        corrected drop the leg uses.
+        """
+        records = [record(0, pct_start=90.0, pct_end=85.0, distance_km=30.0,
+                          charged_during_day=True, sessions_pct_added=10.0)]
+        series, distance_series, skipped = analyze.build_efficiency_series(
+            records, CONFIG)
+        # Corrected drop = 90 - 85 + 10 = 15% -> 30/15 = 2.0 km per 1%.
+        self.assertEqual([d for d, _ in series], [D1])
+        self.assertAlmostEqual(series[0][1], 30.0 / 15.0, places=6)
+        self.assertEqual([x for x, _, _ in distance_series], [30.0])
+        self.assertEqual(sum(skipped.values()), 0)
 
     def test_unit_factor_scales_values_and_band(self):
         """A unit_factor rescales values and the plausibility band alike."""
@@ -457,18 +501,32 @@ class EnergyAccountingTest(unittest.TestCase):
         self.assertIsNone(result["gap_per_day"])
         self.assertIsNone(result["gap_per_100km"])
 
-    def test_midday_charge_days_are_excluded(self):
-        """A top-up day has an understated drop and must not bias the ratio."""
+    def test_midday_charge_days_are_included_with_correction(self):
+        """A top-up day's corrected drop counts toward the comparison."""
         records = [
             record(0, pct_start=90.0, pct_end=70.0, kwh_used=10.0,
                    distance_km=50.0, capacity_kwh=71.2),
             record(1, pct_start=90.0, pct_end=85.0, kwh_used=10.0,
                    distance_km=50.0, capacity_kwh=71.2,
-                   charged_during_day=True),   # would halve the apparent ratio
+                   charged_during_day=True, sessions_pct_added=10.0),
+        ]
+        result = analyze.energy_accounting(records)
+        # Corrected drop for day 1 = 90 - 85 + 10 = 15%.
+        self.assertEqual(result["days"], 2)
+        self.assertAlmostEqual(result["soc_kwh"], (0.20 + 0.15) * 71.2,
+                               places=6)
+        self.assertAlmostEqual(result["api_kwh"], 20.0, places=6)
+
+    def test_midday_charge_without_session_data_keeps_raw_drop(self):
+        """With no session data the raw (understated) drop still counts."""
+        records = [
+            record(0, pct_start=90.0, pct_end=85.0, kwh_used=10.0,
+                   distance_km=50.0, capacity_kwh=71.2,
+                   charged_during_day=True),
         ]
         result = analyze.energy_accounting(records)
         self.assertEqual(result["days"], 1)
-        self.assertAlmostEqual(result["soc_kwh"], 0.20 * 71.2, places=6)
+        self.assertAlmostEqual(result["soc_kwh"], 0.05 * 71.2, places=6)
         self.assertAlmostEqual(result["api_kwh"], 10.0, places=6)
 
 
