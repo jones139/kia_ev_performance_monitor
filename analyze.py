@@ -403,15 +403,19 @@ def estimate_series(
                 # A mid-day top-up refilled part of the drop, so the raw
                 # %-delta understates consumption.  When sessions data
                 # covers the top-up, add the session charge back to the net
-                # SoC change to recover the true consumption; otherwise the
-                # %-based estimate would read far too high and the day is
-                # skipped as before.
-                corrected = pct_delta + record.sessions_pct_added
-                if corrected > 0:
-                    pct_delta = corrected
-                else:
+                # SoC change to recover the true consumption; with no
+                # session data the day is skipped rather than producing an
+                # inflated estimate from the uncorrected drop.
+                if record.sessions_pct_added <= 0:
                     skipped["charged_during_day"] += 1
                     pct_delta = None
+                else:
+                    corrected = pct_delta + record.sessions_pct_added
+                    if corrected > 0:
+                        pct_delta = corrected
+                    else:
+                        skipped["charged_during_day"] += 1
+                        pct_delta = None
         elif record.distance_km is not None:
             # A driving day with no morning/evening sample pair: the
             # %-based method cannot be applied.

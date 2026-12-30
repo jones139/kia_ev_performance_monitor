@@ -196,6 +196,7 @@ def build_context(
     graph_file: str = "range_analysis.png",
     samples_file: str = "samples.csv",
     daily_file: str = "daily.csv",
+    sessions: list[dict] | None = None,
     units: str | None = None,
     recent_days: int | None = None,
     now: datetime | None = None,
@@ -204,11 +205,13 @@ def build_context(
 
     Interface: takes the config dict, parsed samples (analyze.load_samples),
     parsed daily stats (analyze.load_daily), the file names to link to, an
-    optional units override and an optional number of recent-day rows.
-    Returns a SiteContext.  Uses exactly the same loaders / estimators /
-    thresholds as analyze.py, then converts the range and distance figures
-    into the reporting units.  Raises ValueError when there are no usable
-    estimates at all (analyze.py rejects that case too).
+    optional list of parsed charging sessions (analyze.load_sessions; None
+    means no session data), an optional units override and an optional
+    number of recent-day rows.  Returns a SiteContext.  Uses exactly the
+    same loaders / estimators / thresholds as analyze.py, then converts the
+    range and distance figures into the reporting units.  Raises ValueError
+    when there are no usable estimates at all (analyze.py rejects that case
+    too).
     """
     analysis_cfg = config["analysis"]
     window_days = int(analysis_cfg["rolling_window_days"])
@@ -218,7 +221,9 @@ def build_context(
     unit_label, unit_factor = analyze.output_units(config, units)
 
     default_capacity, _, _ = kia_common.resolve_battery_capacity_kwh(None, config)
-    records = analyze.build_day_records(samples, daily, config, default_capacity)
+    records = analyze.build_day_records(
+        samples, daily, sessions or [], config, default_capacity
+    )
     kwh_correction, kwh_correction_note = analyze.resolve_kwh_correction(
         config, records
     )
@@ -655,9 +660,13 @@ def main(argv: list[str] | None = None) -> int:
     paths = kia_common.paths_from_config(config)
     samples_path = paths["samples"]
     daily_path = paths["daily"]
+    # Default matches analyze.py / push_service.py: charging_sessions.csv in
+    # the data dir (an empty list is fine when the file does not exist).
+    sessions_path = paths["data_dir"] / "charging_sessions.csv"
     if args.data_dir:
         samples_path = Path(args.data_dir) / samples_path.name
         daily_path = Path(args.data_dir) / daily_path.name
+        sessions_path = Path(args.data_dir) / sessions_path.name
     output_dir = resolve_output_dir(config, args.output_dir)
     graph_path = output_dir / paths["graph"].name
 
@@ -673,6 +682,7 @@ def main(argv: list[str] | None = None) -> int:
 
     samples = analyze.load_samples(samples_path)
     daily = analyze.load_daily(daily_path)
+    sessions = analyze.load_sessions(sessions_path)
     if not samples and not daily:
         logger.error("No data found (%s and %s missing or empty). "
                      "Run collect.py first.", samples_path, daily_path)
@@ -684,6 +694,7 @@ def main(argv: list[str] | None = None) -> int:
             graph_file=graph_path.name,
             samples_file=samples_path.name,
             daily_file=daily_path.name,
+            sessions=sessions,
             units=args.units,
             recent_days=args.recent_days,
         )

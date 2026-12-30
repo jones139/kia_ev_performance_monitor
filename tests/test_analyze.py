@@ -128,7 +128,7 @@ class BuildDayRecordsTest(unittest.TestCase):
             samples = analyze.load_samples(samples_path)
             daily = analyze.load_daily(daily_path)
         records = {r.date: r for r in
-                   analyze.build_day_records(samples, daily, CONFIG, 60.0)}
+                   analyze.build_day_records(samples, daily, [], CONFIG, 60.0)}
         self.assertEqual(sorted(records), [
             date(2026, 11, d) for d in (1, 2, 3, 4)])
         self.assertEqual(records[date(2026, 11, 1)].capacity_kwh, 60.0)  # default
@@ -166,7 +166,7 @@ class BuildDayRecordsTest(unittest.TestCase):
             write_samples_csv(path, samples_rows)
             samples = analyze.load_samples(path)
         records = {r.date: r for r in
-                   analyze.build_day_records(samples, {}, CONFIG, 71.2)}
+                   analyze.build_day_records(samples, {}, [], CONFIG, 71.2)}
         self.assertFalse(records[date(2026, 11, 2)].charged_during_day)
         self.assertTrue(records[date(2026, 11, 3)].charged_during_day)
 
@@ -352,8 +352,10 @@ class ResolveKwhCorrectionTest(unittest.TestCase):
 
     def test_auto_uses_inverse_of_energy_ratio(self):
         """With enough days, auto returns 1 / (api/soc) and explains it."""
+        config = copy.deepcopy(CONFIG)
+        config["analysis"]["api_energy_correction"] = "auto"
         factor, note = analyze.resolve_kwh_correction(
-            CONFIG, self._records(12, 0.80)
+            config, self._records(12, 0.80)
         )
         self.assertAlmostEqual(factor, 1.25, places=6)
         self.assertIn("80%", note)
@@ -361,16 +363,20 @@ class ResolveKwhCorrectionTest(unittest.TestCase):
 
     def test_auto_needs_enough_days(self):
         """Too few qualifying days -> no correction."""
+        config = copy.deepcopy(CONFIG)
+        config["analysis"]["api_energy_correction"] = "auto"
         factor, note = analyze.resolve_kwh_correction(
-            CONFIG, self._records(3, 0.80)
+            config, self._records(3, 0.80)
         )
         self.assertEqual(factor, 1.0)
         self.assertIn("using 1.00", note)
 
     def test_auto_ignores_ratio_above_one(self):
         """If the API matches or exceeds SOC energy, no correction is made."""
+        config = copy.deepcopy(CONFIG)
+        config["analysis"]["api_energy_correction"] = "auto"
         factor, _ = analyze.resolve_kwh_correction(
-            CONFIG, self._records(12, 1.02)
+            config, self._records(12, 1.02)
         )
         self.assertEqual(factor, 1.0)
 
