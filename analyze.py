@@ -10,7 +10,7 @@ push_service.py (data/charging_sessions.csv), and produces:
     energy-accounting check comparing the API's daily kWh with the battery
     energy implied by the battery-% drop (a ratio below 1 means the API
     under-reports consumption and method 2 reads high)
-  * a PNG graph with four panels:
+  * a PNG graph with six panels:
 
       Method 1 (battery % change vs distance driven):
           full range (km) = distance / pct_drop * 100
@@ -34,6 +34,17 @@ push_service.py (data/charging_sessions.csv), and produces:
       Method 1 / Method 2 range ratio:  method 1 estimate divided by method
           2 estimate for each day where both exist, showing how the two
           methods' estimates vary relative to one another.
+
+      Unit per percent battery change, over time:  for each driving leg
+          (morning post-charge % -> evening pre-charge %), the distance
+          driven divided by the % drop, in the reporting units; the same
+          relationship as method 1's range estimate rescaled (full range
+          = 100x this value).  Spot values plus a rolling average.
+
+      Unit per percent battery change, over distance:  the same per-leg
+          metric plotted against cumulative distance driven (km) instead
+          of dates, so short journeys at a low state of charge (which skew
+          range estimates) show up as dips as the odometer advances.
 
     Each method panel shows the daily spot estimate, a rolling average over
     the previous N days (default 7), and a "planning range" line: the rolling
@@ -584,6 +595,95 @@ def resolve_kwh_correction(
     return clamped, "configured in config.toml"
 
 
+def build_efficiency_series(
+    records: list[DayRecord], config: dict, unit_factor: float = 1.0
+) -> tuple[
+    list[tuple[date, float]],
+    list[tuple[float, float]],
+    dict[str, int],
+]:
+    """Compute "unit per percent battery change" for each driving leg.
+
+    The metric answers "how many unit (miles or km) do I get per percent
+    of battery I use?", which is method 1's range estimate rescaled:
+    ``unit_per_pct = unit_driven / pct_drop`` (the full-pack range in the
+    reporting unit is simply 100x this).
+
+    Each DayRecord's ``pct_start``/``pct_end`` pair (first post_charge →
+    last pre_charge sample of the day, see build_day_records) IS the
+    driving leg, so legs are derived from the DayRecords directly and
+    ``distance_km`` is taken from the API's daily figures.  The same
+    sanity gates as estimate_series apply ([analysis].min_pct_delta,
+    .min_distance_km, and the min_range_km/max_range_km plausibility
+    band); the band is rescaled by ``unit_factor`` (the km→reporting-unit
+    factor from output_units) because the metric is expressed in the
+    reporting unit while the band is stored in km.
+
+    Returns ``(series, distance_series, skipped)`` where ``series`` holds
+    ``(leg_date, unit_per_pct)`` (the leg's calendar day),
+    ``distance_series`` the same values plotted against cumulative
+    distance driven (km) for the "versus distance driven" graph, and
+    ``skipped`` counts rejected legs by reason: missing_sample_pair
+    (no % pair), charged_during_day (mid-day top-up, raw drop
+    understates), pct_delta_too_small, usage_too_small (distance below
+    min_distance_km), implausible_estimate (outside the band).
+    """
+    analysis = config.get("analysis", {})
+    min_pct_delta = float(analysis.get("min_pct_delta", 2.0))
+    min_distance_km = float(analysis.get("min_distance_km", 1.0))
+    band_lo = float(analysis.get("min_range_km", 150.0)) * unit_factor / 100.0
+    band_hi = float(analysis.get("max_range_km", 500.0)) * unit_factor / 100.0
+
+    skipped = {
+        "missing_sample_pair": 0,
+        "charged_during_day": 0,
+        "pct_delta_too_small": 0,
+        "usage_too_small": 0,
+        "implausible_estimate": 0,
+    }
+
+    series: list[tuple[date, float]] = []
+    distance_series: list[tuple[float, float]] = []
+    cumulative_km = 0.0
+    for record in records:
+        if record.pct_start is None or record.pct_end is None:
+            skipped["missing_sample_pair"] += 1
+            continue
+        if record.distance_km is None:
+            skipped["missing_sample_pair"] += 1
+            continue
+
+        if record.charged_during_day:
+            # A mid-day top-up refilled part of the drop, so the raw
+            # %-delta understates consumption; the session data that
+            # could correct it belongs to estimate_series, not here.
+            skipped["charged_during_day"] += 1
+            continue
+
+        pct_drop = record.pct_start - record.pct_end
+        if pct_drop <= 0:
+            # Battery rose between post and pre charge: not a driving leg.
+            skipped["missing_sample_pair"] += 1
+            continue
+        if pct_drop < min_pct_delta:
+            skipped["pct_delta_too_small"] += 1
+            continue
+        if record.distance_km < min_distance_km:
+            skipped["usage_too_small"] += 1
+            continue
+
+        value = record.distance_km * unit_factor / pct_drop
+        if not band_lo <= value <= band_hi:
+            skipped["implausible_estimate"] += 1
+            continue
+
+        series.append((record.date, value))
+        cumulative_km += record.distance_km
+        distance_series.append((cumulative_km, value))
+
+    return series, distance_series, skipped
+
+
 def rolling_average(
     series: list[tuple[date, float]], window_days: int,
     weight_map: dict[date, float] | None = None,
@@ -681,6 +781,7 @@ def make_graph(
     show: bool = False,
     unit_label: str = "km",
     share_y_groups: list[list[int]] | None = None,
+    x_axis_panel: int | None = None,
 ) -> None:
     """Render the range graph (one panel per metric) and save it as a PNG.
 
@@ -689,12 +790,15 @@ def make_graph(
     "Estimated range (unit)") and ``lines`` (a list of
     ``(label, xs, ys, style_kwargs)`` tuples, where ``xs``/``ys`` are parallel
     lists of dates and values), the vehicle name (figure title), ``show`` to
-    also display the figure interactively (requires a desktop session) and
-    ``unit_label`` ("km"/"mi") for the default y-axis label; series values must
-    already be in that unit.  ``share_y_groups`` is a list of panel-index
+    also display the figure interactively (requires a desktop session),
+    ``unit_label`` ("km"/"mi") for the default y-axis label (series values must
+    already be in that unit), ``share_y_groups`` (a list of panel-index
     groups that are given a common y-axis range, so the two method panels can
-    be compared directly.  Uses the non-interactive Agg backend unless
-    ``show`` is set, so it is safe to run headless on a server.
+    be compared directly) and ``x_axis_panel``: index of the one panel whose
+    x-axis is cumulative distance driven (numeric) rather than dates; the
+    other panels stay on dates and the figure is not sharex.  Uses the
+    non-interactive Agg backend unless ``show`` is set, so it is safe to run
+    headless on a server.
     """
     import matplotlib
 
@@ -703,8 +807,10 @@ def make_graph(
     import matplotlib.pyplot as plt
 
     n = len(panels)
+    sharex = x_axis_panel is None
     fig, axes = plt.subplots(
-        n, 1, figsize=(12, 2.9 * n + 1.0), sharex=True, constrained_layout=True
+        n, 1, figsize=(12, 2.9 * n + 1.0),
+        sharex=sharex, constrained_layout=True,
     )
     if n == 1:
         axes = [axes]
@@ -743,12 +849,25 @@ def make_graph(
                     fontsize=11, color="#666666")
             ax.set_yticks([])
         ax.grid(True, alpha=0.3)
-    axes[-1].set_xlabel("Date")
+    # Label the x-axes.  With a dedicated distance panel the figure is not
+    # sharex, so the date panels hide their tick labels (kept for reference
+    # but not repeated) and only the distance panel shows numeric ticks.
+    if sharex:
+        axes[-1].set_xlabel("Date")
+        fig.autofmt_xdate()
+    else:
+        for idx, ax in enumerate(axes):
+            if idx != x_axis_panel:
+                ax.tick_params(labelbottom=False)
+        date_axes = [ax for idx, ax in enumerate(axes) if idx != x_axis_panel]
+        for ax in date_axes:
+            ax.figure.autofmt_xdate()
+        axes[x_axis_panel].set_xlabel("Cumulative distance driven (km)")
     fig.suptitle(
-        f"{vehicle_name}: estimated range on a full charge (100%\u21920%)",
+        f"{vehicle_name}: range and efficiency on a full charge "
+        f"(100%\u21920%)",
         fontsize=13,
     )
-    fig.autofmt_xdate()
     output_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(output_path, dpi=150)
     logger.info("Graph saved to %s", output_path)
@@ -769,6 +888,7 @@ def print_summary(
     unit_factor: float = 1.0,
     kwh_correction: float = 1.0,
     correction_note: str = "",
+    eff_skipped: dict[str, int] | None = None,
 ) -> None:
     """Print a text summary of the range analysis to stdout.
 
@@ -779,10 +899,13 @@ def print_summary(
     ``correction_note`` describe the factor already applied to method 2's
     kWh (resolve_kwh_correction).  Range series passed in must already be
     in the reporting unit; distances taken from records are converted
-    here.  Prints: data period, the method-2 correction, per-method latest
-    spot value / rolling average / planning range, period and
-    recent-window totals, average efficiency, the implied-capacity
-    diagnostic and rejected-day counts.  Returns None.
+    here.  ``eff_skipped`` optionally carries the per-leg counters from
+    build_efficiency_series; it is reported on its own line because its
+    keys overlap with the range-estimate reasons.  Prints: data period,
+    the method-2 correction, per-method latest spot value / rolling
+    average / planning range, period and recent-window totals, average
+    efficiency, the implied-capacity diagnostic and rejected-day counts.
+    Returns None.
     """
     driving_days = [r for r in records if r.distance_km is not None]
     line = "-" * 62
@@ -870,6 +993,13 @@ def print_summary(
             f"{count} ({reason.replace('_', ' ')})"
             for reason, count in rejected.items()
         ))
+    if eff_skipped:
+        rejected_legs = {r: c for r, c in eff_skipped.items() if c}
+        if rejected_legs:
+            print("Legs excluded (unit per percent): " + ", ".join(
+                f"{count} ({reason.replace('_', ' ')})"
+                for reason, count in rejected_legs.items()
+            ))
     print(line)
 
 
@@ -982,6 +1112,16 @@ def main(argv: list[str] | None = None) -> int:
     # Distance is stored in km; convert it to the reporting units too.
     series["distance"] = scale_series(series["distance"], unit_factor)
 
+    # "Miles per percent battery change" per driving leg: the same
+    # relationship as method 1's range estimate rescaled to the reporting
+    # unit (full-pack range = 100x this).  build_efficiency_series applies
+    # the unit_factor itself, so the result is NOT rescaled again below.
+    eff_series, eff_distance_series, eff_skipped = build_efficiency_series(
+        records, config, unit_factor
+    )
+    eff_rolling = rolling_average(eff_series, window_days)
+    eff_unit_title = "Miles" if unit_label == "mi" else "km"
+
     # Ratio of method 1 to method 2 range, per day where both exist.
     pct_by_date = dict(series["range_pct"])
     kwh_by_date = dict(series["range_kwh"])
@@ -1080,6 +1220,24 @@ def main(argv: list[str] | None = None) -> int:
                 )
             ],
         },
+        {
+            "title": f"{eff_unit_title} per percent battery change (vs time)",
+            "ylabel": f"{unit_label} per 1% battery",
+            "lines": panel_lines(eff_series, eff_rolling, None, None, ""),
+        },
+        {
+            "title": f"{eff_unit_title} per percent battery change (vs distance)",
+            "ylabel": f"{unit_label} per 1% battery",
+            "lines": [
+                (
+                    "Per-leg efficiency",
+                    [x for x, _ in eff_distance_series],
+                    [v for _, v in eff_distance_series],
+                    {"color": COLOR_SPOT, "marker": ".", "markersize": 5,
+                     "linewidth": 0.8},
+                )
+            ],
+        },
     ]
     make_graph(
         graph_path,
@@ -1088,10 +1246,11 @@ def main(argv: list[str] | None = None) -> int:
         show=args.show,
         unit_label=unit_label,
         share_y_groups=[[0, 1]],
+        x_axis_panel=5,
     )
     print_summary(records, series, skipped, rolling_pct, rolling_kwh,
                   window_days, plan_factor, unit_label, unit_factor,
-                  kwh_correction, correction_note)
+                  kwh_correction, correction_note, eff_skipped=eff_skipped)
     return 0
 
 

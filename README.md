@@ -252,6 +252,18 @@ only run from 100 % down to 20 % (`[analysis].plan_max_pct` /
 efficiency figure in miles instead of km — storage, sanity thresholds
 and the plausibility band always stay km internally.
 
+The graph has **six panels**: the two method panels, daily distance
+travelled, the method 1 / method 2 range ratio, and two **efficiency**
+panels showing "unit per percent battery change" — i.e. how many unit
+(miles or km) the car travels per 1 % of battery used.  This is method
+1's range estimate rescaled (`unit_per_pct = distance × unit_factor /
+pct_drop`; full-pack range = 100 × this).  One panel plots efficiency
+against time, the other against cumulative distance driven; the latter
+gets its own numeric x-axis while the other panels stay on dates.
+The same sanity gates apply as for the range estimates (minimum %
+delta, minimum distance, plausibility band rescaled to the reporting
+unit), and rejected legs are counted in the summary on a separate line.
+
 A day on which the car charged again *between* the morning and evening
 samples is skipped by method 1 (counted as "charged during day"): the
 top-up refilled part of the drop, so `drop × capacity` would understate

@@ -253,6 +253,82 @@ class EstimateSeriesTest(unittest.TestCase):
         )
 
 
+class BuildEfficiencySeriesTest(unittest.TestCase):
+    """Tests for analyze.build_efficiency_series gates and outputs."""
+
+    def setUp(self):
+        """Build one DayRecord exercising every accept/skip rule."""
+        self.records = [
+            record(0, pct_start=90.0, pct_end=80.0, distance_km=40.0),
+            # accepted: 40 km / 10% drop -> 4.0 km per 1%
+            record(1, pct_start=90.0, pct_end=89.0, distance_km=4.0),
+            # % drop 1.0 < min_pct_delta (2.0)
+            record(2, pct_start=80.0, pct_end=85.0, distance_km=30.0,
+                   charged_during_day=True),   # mid-day top-up
+            record(3, pct_start=90.0, pct_end=80.0, distance_km=0.5),
+            # distance 0.5 < min_distance_km (1.0)
+            record(4, distance_km=50.0),        # no % pair at all
+            record(5, pct_start=90.0, distance_km=50.0),  # pct_end missing
+            record(6, pct_start=90.0, pct_end=80.0),      # no distance
+            record(7, pct_start=80.0, pct_end=80.0, distance_km=50.0),
+            # pct_drop == 0: battery rose, not a driving leg
+            record(8, pct_start=90.0, pct_end=80.0, distance_km=10.0),
+            # 10/10 = 1.0 km/% sits below the 1.5 plausibility floor
+        ]
+        self.series, self.distance_series, self.skipped = \
+            analyze.build_efficiency_series(self.records, CONFIG)
+
+    def test_accepted_values(self):
+        """Accepted legs give distance/pct_drop in the reporting unit."""
+        self.assertEqual([d for d, _ in self.series], [D1])
+        self.assertAlmostEqual(self.series[0][1], 40.0 / 10.0, places=6)
+
+    def test_cumulative_distance_counts_only_accepted_legs(self):
+        """The vs-distance x axis accumulates km of accepted legs only."""
+        self.assertEqual([x for x, _ in self.distance_series], [40.0])
+        self.assertEqual([v for _, v in self.distance_series],
+                         [v for _, v in self.series])
+
+    def test_skip_counters(self):
+        """Every rejection rule must be counted exactly once here."""
+        self.assertEqual(self.skipped, {
+            "missing_sample_pair": 4,
+            "charged_during_day": 1,
+            "pct_delta_too_small": 1,
+            "usage_too_small": 1,
+            "implausible_estimate": 1,
+        })
+
+    def test_unit_factor_scales_values_and_band(self):
+        """A unit_factor rescales values and the plausibility band alike."""
+        f = 0.621371  # km -> miles
+        series, distance_series, skipped = analyze.build_efficiency_series(
+            self.records, CONFIG, f)
+        # 40 km over 10% -> 40*0.621371/10 mi/%; band floors at
+        # 150*0.621371/100 = 0.932... mi/%, so the leg still qualifies.
+        self.assertEqual([d for d, _ in series], [D1])
+        self.assertAlmostEqual(series[0][1], 40.0 * f / 10.0, places=6)
+        self.assertAlmostEqual(distance_series[0][0], 40.0, places=6)
+        self.assertEqual(skipped["implausible_estimate"], 1)
+
+    def test_band_edges_are_inclusive(self):
+        """Values exactly at min_range/100 or max_range/100 are kept."""
+        config = copy.deepcopy(CONFIG)
+        config.setdefault("analysis", {})
+        config["analysis"]["min_range_km"] = 150.0
+        config["analysis"]["max_range_km"] = 500.0
+        records = [
+            record(0, pct_start=90.0, pct_end=80.0, distance_km=15.0),
+            # 15/10 = 1.5 == band floor
+            record(1, pct_start=90.0, pct_end=80.0, distance_km=50.0),
+            # 50/10 = 5.0 == band ceiling
+        ]
+        series, _, skipped = analyze.build_efficiency_series(
+            records, config)
+        self.assertEqual([d for d, _ in series], [D1, D1 + timedelta(days=1)])
+        self.assertEqual(skipped["implausible_estimate"], 0)
+
+
 class RollingAverageTest(unittest.TestCase):
     """Tests for analyze.rolling_average windowing rules."""
 
@@ -454,15 +530,18 @@ class MakeGraphTest(unittest.TestCase):
         return (label, xs, ys, kw)
 
     def panels(self, empty_first: bool = False):
-        """Four graph panels; optionally the first has no data at all."""
+        """Six graph panels; optionally the first has no data at all."""
         if empty_first:
             spot = rolling = planning = compare_kwh = compare_pct = []
+            eff_time = eff_distance = []
         else:
             spot = [(D1, 300.0), (D1 + timedelta(days=1), 320.0)]
             rolling = [(D1, 300.0), (D1 + timedelta(days=1), 310.0)]
             planning = [(D1, 240.0), (D1 + timedelta(days=1), 248.0)]
             compare_kwh = [(D1, 356.0), (D1 + timedelta(days=1), 356.0)]
             compare_pct = [(D1, 300.0), (D1 + timedelta(days=1), 310.0)]
+            eff_time = [(D1, 4.0), (D1 + timedelta(days=1), 4.2)]
+            eff_distance = [(80.0, 4.0), (140.0, 4.2)]
         return [
             {
                 "title": "Method 1",
@@ -517,6 +596,26 @@ class MakeGraphTest(unittest.TestCase):
                                linewidth=1.2),
                 ],
             },
+            {
+                "title": "km per percent battery change (vs time)",
+                "ylabel": "km per 1% battery",
+                "lines": [
+                    self._line("Daily estimate", eff_time,
+                               color="#9aa5b1", marker=".", markersize=5,
+                               linewidth=0.8),
+                    self._line("7-day rolling average", eff_time,
+                               color="#1f77b4", linewidth=2.2),
+                ],
+            },
+            {
+                "title": "km per percent battery change (vs distance)",
+                "ylabel": "km per 1% battery",
+                "lines": [
+                    self._line("Per-leg efficiency", eff_distance,
+                               color="#9aa5b1", marker=".", markersize=5,
+                               linewidth=0.8),
+                ],
+            },
         ]
 
     def render(self, empty_first: bool) -> Path:
@@ -525,11 +624,12 @@ class MakeGraphTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, tmp, True)
         path = Path(tmp) / "graph.png"
         analyze.make_graph(path, self.panels(empty_first),
-                           vehicle_name="PV5-TEST", share_y_groups=[[0, 1]])
+                           vehicle_name="PV5-TEST", share_y_groups=[[0, 1]],
+                           x_axis_panel=5)
         return path
 
     def test_graph_written(self):
-        """A populated four-panel graph must produce a non-trivial PNG."""
+        """A populated six-panel graph must produce a non-trivial PNG."""
         path = self.render(empty_first=False)
         self.assertTrue(path.exists())
         self.assertGreater(path.stat().st_size, 10_000)
