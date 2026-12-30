@@ -42,9 +42,11 @@ push_service.py (data/charging_sessions.csv), and produces:
           = 100x this value).  Spot values plus a rolling average.
 
       Unit per percent battery change, over distance:  the same per-leg
-          metric plotted against cumulative distance driven (km) instead
-          of dates, so short journeys at a low state of charge (which skew
-          range estimates) show up as dips as the odometer advances.
+          metric as a scatter plot, one point per driving leg: x is the
+          distance driven in that leg (reporting units), y is the leg's
+          unit per percent (e.g. 40 miles driven using 20% battery lands
+          at (40, 2)), so long efficient journeys and short wasteful ones
+          can be compared directly.
 
     Each method panel shows the daily spot estimate, a rolling average over
     the previous N days (default 7), and a "planning range" line: the rolling
@@ -621,8 +623,10 @@ def build_efficiency_series(
 
     Returns ``(series, distance_series, skipped)`` where ``series`` holds
     ``(leg_date, unit_per_pct)`` (the leg's calendar day),
-    ``distance_series`` the same values plotted against cumulative
-    distance driven (km) for the "versus distance driven" graph, and
+    ``distance_series`` one scatter point per driving leg,
+    ``(leg_distance, unit_per_pct)``, for the "versus distance" graph:
+    x is the distance driven in that leg in reporting units, y the leg's
+    unit per percent, and
     ``skipped`` counts rejected legs by reason: missing_sample_pair
     (no % pair), charged_during_day (mid-day top-up, raw drop
     understates), pct_delta_too_small, usage_too_small (distance below
@@ -644,7 +648,6 @@ def build_efficiency_series(
 
     series: list[tuple[date, float]] = []
     distance_series: list[tuple[float, float]] = []
-    cumulative_km = 0.0
     for record in records:
         if record.pct_start is None or record.pct_end is None:
             skipped["missing_sample_pair"] += 1
@@ -678,8 +681,8 @@ def build_efficiency_series(
             continue
 
         series.append((record.date, value))
-        cumulative_km += record.distance_km
-        distance_series.append((cumulative_km, value))
+        # x in reporting units too, so both axes match when units are miles.
+        distance_series.append((record.distance_km * unit_factor, value))
 
     return series, distance_series, skipped
 
@@ -795,7 +798,7 @@ def make_graph(
     already be in that unit), ``share_y_groups`` (a list of panel-index
     groups that are given a common y-axis range, so the two method panels can
     be compared directly) and ``x_axis_panel``: index of the one panel whose
-    x-axis is cumulative distance driven (numeric) rather than dates; the
+    x-axis is per-leg distance driven (numeric) rather than dates; the
     other panels stay on dates and the figure is not sharex.  Uses the
     non-interactive Agg backend unless ``show`` is set, so it is safe to run
     headless on a server.
@@ -862,7 +865,7 @@ def make_graph(
         date_axes = [ax for idx, ax in enumerate(axes) if idx != x_axis_panel]
         for ax in date_axes:
             ax.figure.autofmt_xdate()
-        axes[x_axis_panel].set_xlabel("Cumulative distance driven (km)")
+        axes[x_axis_panel].set_xlabel(f"Distance driven per leg ({unit_label})")
     fig.suptitle(
         f"{vehicle_name}: range and efficiency on a full charge "
         f"(100%\u21920%)",
@@ -1226,15 +1229,15 @@ def main(argv: list[str] | None = None) -> int:
             "lines": panel_lines(eff_series, eff_rolling, None, None, ""),
         },
         {
-            "title": f"{eff_unit_title} per percent battery change (vs distance)",
+            "title": f"{eff_unit_title} per percent battery change (per driving leg)",
             "ylabel": f"{unit_label} per 1% battery",
             "lines": [
                 (
                     "Per-leg efficiency",
                     [x for x, _ in eff_distance_series],
                     [v for _, v in eff_distance_series],
-                    {"color": COLOR_SPOT, "marker": ".", "markersize": 5,
-                     "linewidth": 0.8},
+                    {"color": COLOR_SPOT, "marker": "o", "markersize": 6,
+                     "linewidth": 0, "alpha": 0.8},
                 )
             ],
         },

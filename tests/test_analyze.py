@@ -283,8 +283,8 @@ class BuildEfficiencySeriesTest(unittest.TestCase):
         self.assertEqual([d for d, _ in self.series], [D1])
         self.assertAlmostEqual(self.series[0][1], 40.0 / 10.0, places=6)
 
-    def test_cumulative_distance_counts_only_accepted_legs(self):
-        """The vs-distance x axis accumulates km of accepted legs only."""
+    def test_distance_series_is_one_point_per_leg(self):
+        """The scatter x is the leg's own distance; only accepted legs count."""
         self.assertEqual([x for x, _ in self.distance_series], [40.0])
         self.assertEqual([v for _, v in self.distance_series],
                          [v for _, v in self.series])
@@ -308,7 +308,8 @@ class BuildEfficiencySeriesTest(unittest.TestCase):
         # 150*0.621371/100 = 0.932... mi/%, so the leg still qualifies.
         self.assertEqual([d for d, _ in series], [D1])
         self.assertAlmostEqual(series[0][1], 40.0 * f / 10.0, places=6)
-        self.assertAlmostEqual(distance_series[0][0], 40.0, places=6)
+        # x is the leg distance in reporting units too: 40 km -> 40*f mi.
+        self.assertAlmostEqual(distance_series[0][0], 40.0 * f, places=6)
         self.assertEqual(skipped["implausible_estimate"], 1)
 
     def test_band_edges_are_inclusive(self):
@@ -608,12 +609,12 @@ class MakeGraphTest(unittest.TestCase):
                 ],
             },
             {
-                "title": "km per percent battery change (vs distance)",
+                "title": "km per percent battery change (per driving leg)",
                 "ylabel": "km per 1% battery",
                 "lines": [
                     self._line("Per-leg efficiency", eff_distance,
-                               color="#9aa5b1", marker=".", markersize=5,
-                               linewidth=0.8),
+                               color="#9aa5b1", marker="o", markersize=6,
+                               linewidth=0, alpha=0.8),
                 ],
             },
         ]

@@ -258,8 +258,11 @@ panels showing "unit per percent battery change" — i.e. how many unit
 (miles or km) the car travels per 1 % of battery used.  This is method
 1's range estimate rescaled (`unit_per_pct = distance × unit_factor /
 pct_drop`; full-pack range = 100 × this).  One panel plots efficiency
-against time, the other against cumulative distance driven; the latter
-gets its own numeric x-axis while the other panels stay on dates.
+against time; the other is a **scatter plot against distance**, one
+point per driving leg (x = the km/miles driven in that leg, y = that
+leg's unit per 1 % — e.g. a 40-mile leg using 20 % plots at (40, 2)).
+The scatter panel gets its own numeric x-axis while the other panels
+stay on dates.
 The same sanity gates apply as for the range estimates (minimum %
 delta, minimum distance, plausibility band rescaled to the reporting
 unit), and rejected legs are counted in the summary on a separate line.
