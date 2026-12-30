@@ -29,10 +29,12 @@ WHAT IT DOES
           ChargingConnector.LockState                   -> connector lock
           BatteryManagement.BatteryRemain.Ratio         -> remaining %
     * Detects charging SESSIONS (power above a small threshold, or a
-      rising SoC) and writes one start row when charging begins and one
-      end row when it stops (with duration, energy added, SoC gain) to
-      data/charging_sessions.csv.  The raw stream also goes to
-      data/push_events.jsonl via the capture hook (same format as
+      rising SoC) and writes one row per session to
+      data/charging_sessions.csv: a start row is appended when charging
+      begins, then the matching row is overwritten in place with the
+      completed session (duration, energy added, SoC gain) when it
+      stops, so each session is a single row.  The raw stream also goes
+      to data/push_events.jsonl via the capture hook (same format as
       push_capture.py) so nothing is ever lost before the mapping is
       finalised.
     * Keeps a REST fallback alive: every POLL_INTERVAL_MINUTES it calls
@@ -109,17 +111,17 @@ REPLAY_MAX_AGE_SECONDS = 3600
 REARM_AFTER_SECONDS = 60
 
 SESSIONS_COLUMNS = [
-    "status",              # "start" or "end"
+    "status",              # "start" while charging, "end" once complete
     "start_utc",           # ISO8601 UTC when charging began
-    "end_utc",             # ISO8601 UTC when charging ended (end rows only)
-    "duration_min",        # minutes (end rows only)
+    "end_utc",             # ISO8601 UTC when charging ended (set at end)
+    "duration_min",        # minutes (set at end)
     "soc_start_pct",       # SoC % at session start
-    "soc_end_pct",         # SoC % at session end (end rows only)
-    "soc_gain_pct",        # SoC gained during the session (end rows only)
-    "energy_kwh",          # energy added, kWh (end rows only)
-    "peak_power_kw",       # max RealTimePower seen (end rows only)
-    "plug_connected",      # 1/0 plug fastened at session start (end rows)
-    "odometer_km",         # odometer at session start (end rows only)
+    "soc_end_pct",         # SoC % at session end (set at end)
+    "soc_gain_pct",        # SoC gained during the session (set at end)
+    "energy_kwh",          # energy added, kWh (set at end)
+    "peak_power_kw",       # max RealTimePower seen (set at end)
+    "plug_connected",      # 1/0 plug fastened at session start
+    "odometer_km",         # odometer at session start
     "source",              # "push" for all rows written by this service
 ]
 
@@ -352,7 +354,14 @@ class ChargingWatcher:
     def _write_session_row(self, status: str, session: ChargingSession,
                            end_utc=None, duration_min=None, soc_end=None,
                            soc_gain=None, energy_kwh=None) -> None:
-        """Append one start/end row to charging_sessions.csv.
+        """Write one session row to charging_sessions.csv.
+
+        A "start" row is appended when charging begins; the matching
+        "end" row OVERWRITES that start row in place when the session
+        finishes (matched on start_utc), so each session ends up as a
+        single row instead of a redundant start/end pair repeating the
+        same data.  If no start row is found (e.g. the service was
+        restarted mid-session), the end row is appended instead.
 
         Failures are logged, never raised: a CSV hiccup must not take the
         push connection down.
@@ -378,19 +387,75 @@ class ChargingWatcher:
         }
         try:
             self._sessions_path.parent.mkdir(parents=True, exist_ok=True)
-            is_new = (not self._sessions_path.exists()
-                      or self._sessions_path.stat().st_size == 0)
-            with open(self._sessions_path, "a", newline="",
-                      encoding="utf-8") as handle:
-                writer = csv.DictWriter(handle, fieldnames=SESSIONS_COLUMNS)
-                if is_new:
-                    writer.writeheader()
-                writer.writerow(row)
+            if status == "end":
+                self._upsert_session_row_locked(row)
+            else:
+                self._append_session_row(row)
         except OSError as error:
             logger.warning(
                 "push: could not write session row to %s (%s)",
                 self._sessions_path, error,
             )
+
+    def _append_session_row(self, row: dict) -> None:
+        """Append one row to charging_sessions.csv (header if new file)."""
+        is_new = (not self._sessions_path.exists()
+                  or self._sessions_path.stat().st_size == 0)
+        with open(self._sessions_path, "a", newline="",
+                  encoding="utf-8") as handle:
+            writer = csv.DictWriter(handle, fieldnames=SESSIONS_COLUMNS)
+            if is_new:
+                writer.writeheader()
+            writer.writerow(row)
+
+    def _upsert_session_row_locked(self, row: dict) -> None:
+        """Replace the matching "start" row with the end row, in place.
+
+        Reads the existing CSV, swaps the first row whose status is
+        "start" and whose start_utc matches for the completed end row,
+        and rewrites the file atomically (temp file + os.replace).  If
+        no start row matches, the end row is appended.  Any read error
+        degrades to a plain append so session data is never lost.
+        """
+        path = self._sessions_path
+        try:
+            with open(path, "r", newline="", encoding="utf-8") as handle:
+                rows = list(csv.DictReader(handle))
+        except FileNotFoundError:
+            rows = []
+        except (OSError, csv.Error) as error:
+            logger.warning(
+                "push: could not read %s for in-place update (%s); "
+                "appending end row instead", path, error,
+            )
+            self._append_session_row(row)
+            return
+
+        replaced = False
+        out_rows: list[dict] = []
+        for existing in rows:
+            if (not replaced
+                    and existing.get("status") == "start"
+                    and existing.get("start_utc") == row["start_utc"]):
+                out_rows.append(row)
+                replaced = True
+            else:
+                out_rows.append(existing)
+        if not replaced:
+            out_rows.append(row)
+
+        tmp_path = path.with_suffix(path.suffix + ".tmp")
+        with open(tmp_path, "w", newline="", encoding="utf-8") as handle:
+            writer = csv.DictWriter(handle, fieldnames=SESSIONS_COLUMNS)
+            writer.writeheader()
+            writer.writerows(out_rows)
+        tmp_path.replace(path)
+        if replaced:
+            logger.debug("push: session start row replaced in place in %s",
+                         path)
+        else:
+            logger.debug("push: no matching start row for %s; appended end "
+                         "row to %s", row["start_utc"], path)
 
     # -- queries / shutdown --------------------------------------------------
 

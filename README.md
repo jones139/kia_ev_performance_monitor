@@ -27,7 +27,7 @@ folder.
 | `data/samples.csv` | One appended row per `collect.py` run (timestamp, sample type, battery %, odometer, capacity used). |
 | `data/daily.csv` | Per-calendar-day driving stats from the API (distance, kWh used + breakdown), refreshed on every run. |
 | `data/push_events.jsonl` | One JSON line per raw MQTT push delivery (topic, hex payload, parsed fields), appended by the push service as events arrive. |
-| `data/charging_sessions.csv` | Charging sessions detected from the push stream: start/end rows with SoC gain, energy added, peak power and duration. |
+| `data/charging_sessions.csv` | Charging sessions detected from the push stream: one row per session with SoC gain, energy added, peak power and duration (the start row is overwritten in place when the session completes). |
 | `data/range_analysis.png` | The range graph produced by `analyze.py`. |
 | `publish/` | Generated static website (`index.html`, graph, CSV copies) — upload this folder. Not committed. |
 | `one_off/import_manual_charges.py` | One-off (re-runnable) converter: pre-populates the CSVs from the manual charging spreadsheet `PV5_Efficiency.xlsx`. |
@@ -94,8 +94,10 @@ How it works:
   (the installed library discards the payload; nothing in it is modified).
 * Detects charging sessions — `RealTimePower >= 0.5 kW`, or SoC rising by
   more than 0.05 % between pushes as a trickle-charge fallback — and
-  appends start/end rows (SoC gain, energy, peak power, duration) to
-  `data/charging_sessions.csv`.
+  writes one row per session to `data/charging_sessions.csv`: a start
+  row is appended when charging begins, then overwritten in place with
+  the completed session (SoC gain, energy, peak power, duration) when
+  it stops.
 * Falls back to a cached REST poll every 15 minutes (and on push
   disconnect) so snapshots never stall; this stays well inside the API's
   ToS-safe call limits. `collect.py`'s own cron runs are unaffected.
