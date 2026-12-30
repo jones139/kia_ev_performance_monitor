@@ -90,6 +90,13 @@ COLOR_ROLLING = "#1f77b4"   # rolling average (solid blue)
 COLOR_PLANNING = "#e67e22"  # planning range (dashed orange)
 COLOR_COMPARE = "#9ca3af"   # faint comparison line: the other method's result
 
+# Seasonal colours for the per-leg efficiency scatter: red = summer
+# (Jun/Jul/Aug), blue = winter (Dec/Jan/Feb), grey = every other month.
+COLOR_SUMMER = "#d62728"
+COLOR_WINTER = "#1f77b4"
+SUMMER_MONTHS = {6, 7, 8}
+WINTER_MONTHS = {12, 1, 2}
+
 # A charge ending more than this long after the morning sample counts as a
 # mid-day top-up.  Duplicate records of the SAME overnight charge (the
 # collector and the spreadsheet import both anchor it) differ by minutes,
@@ -601,7 +608,7 @@ def build_efficiency_series(
     records: list[DayRecord], config: dict, unit_factor: float = 1.0
 ) -> tuple[
     list[tuple[date, float]],
-    list[tuple[float, float]],
+    list[tuple[float, float, int]],
     dict[str, int],
 ]:
     """Compute "unit per percent battery change" for each driving leg.
@@ -624,9 +631,10 @@ def build_efficiency_series(
     Returns ``(series, distance_series, skipped)`` where ``series`` holds
     ``(leg_date, unit_per_pct)`` (the leg's calendar day),
     ``distance_series`` one scatter point per driving leg,
-    ``(leg_distance, unit_per_pct)``, for the "versus distance" graph:
-    x is the distance driven in that leg in reporting units, y the leg's
-    unit per percent, and
+    ``(leg_distance, unit_per_pct, month)``, for the "versus distance"
+    graph: x is the distance driven in that leg in reporting units, y the
+    leg's unit per percent, and month the leg's calendar month (used to
+    colour-code the scatter by season), and
     ``skipped`` counts rejected legs by reason: missing_sample_pair
     (no % pair), charged_during_day (mid-day top-up, raw drop
     understates), pct_delta_too_small, usage_too_small (distance below
@@ -647,7 +655,7 @@ def build_efficiency_series(
     }
 
     series: list[tuple[date, float]] = []
-    distance_series: list[tuple[float, float]] = []
+    distance_series: list[tuple[float, float, int]] = []
     for record in records:
         if record.pct_start is None or record.pct_end is None:
             skipped["missing_sample_pair"] += 1
@@ -682,9 +690,47 @@ def build_efficiency_series(
 
         series.append((record.date, value))
         # x in reporting units too, so both axes match when units are miles.
-        distance_series.append((record.distance_km * unit_factor, value))
+        # The month rides along so the graph can colour points by season.
+        distance_series.append(
+            (record.distance_km * unit_factor, value, record.date.month)
+        )
 
     return series, distance_series, skipped
+
+
+def eff_season_lines(points: list[tuple[float, float, int]]):
+    """Split per-leg scatter points by season into line tuples.
+
+    Each point carries the leg's month; red = summer (Jun/Jul/Aug),
+    blue = winter (Dec/Jan/Feb), grey = every other month.  A season
+    with no legs produces no line, so the legend only lists seasons
+    that actually have data.
+    """
+    seasons = (
+        ("Summer (Jun-Aug)", COLOR_SUMMER, SUMMER_MONTHS),
+        ("Winter (Dec-Feb)", COLOR_WINTER, WINTER_MONTHS),
+        ("Other months", COLOR_SPOT, None),
+    )
+    lines: list[tuple[str, list, list, dict]] = []
+    for label, color, months in seasons:
+        if months is None:
+            # Grey bucket: everything that is neither summer nor winter.
+            selected = [
+                (x, v) for x, v, m in points
+                if m not in SUMMER_MONTHS and m not in WINTER_MONTHS
+            ]
+        else:
+            selected = [
+                (x, v) for x, v, m in points if m in months
+            ]
+        if selected:
+            lines.append((
+                label,
+                [x for x, _ in selected], [v for _, v in selected],
+                {"color": color, "marker": "o", "markersize": 6,
+                 "linewidth": 0, "alpha": 0.8},
+            ))
+    return lines
 
 
 def rolling_average(
@@ -1231,15 +1277,7 @@ def main(argv: list[str] | None = None) -> int:
         {
             "title": f"{eff_unit_title} per percent battery change (per driving leg)",
             "ylabel": f"{unit_label} per 1% battery",
-            "lines": [
-                (
-                    "Per-leg efficiency",
-                    [x for x, _ in eff_distance_series],
-                    [v for _, v in eff_distance_series],
-                    {"color": COLOR_SPOT, "marker": "o", "markersize": 6,
-                     "linewidth": 0, "alpha": 0.8},
-                )
-            ],
+            "lines": eff_season_lines(eff_distance_series),
         },
     ]
     make_graph(

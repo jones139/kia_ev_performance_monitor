@@ -262,7 +262,9 @@ against time; the other is a **scatter plot against distance**, one
 point per driving leg (x = the km/miles driven in that leg, y = that
 leg's unit per 1 % — e.g. a 40-mile leg using 20 % plots at (40, 2)).
 The scatter panel gets its own numeric x-axis while the other panels
-stay on dates.
+stay on dates, and its points are colour-coded by the month of the leg:
+red = summer (Jun/Jul/Aug), blue = winter (Dec/Jan/Feb), grey = every
+other month, so seasonal driving behaviour is easy to spot.
 The same sanity gates apply as for the range estimates (minimum %
 delta, minimum distance, plausibility band rescaled to the reporting
 unit), and rejected legs are counted in the summary on a separate line.

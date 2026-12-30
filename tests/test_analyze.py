@@ -285,9 +285,14 @@ class BuildEfficiencySeriesTest(unittest.TestCase):
 
     def test_distance_series_is_one_point_per_leg(self):
         """The scatter x is the leg's own distance; only accepted legs count."""
-        self.assertEqual([x for x, _ in self.distance_series], [40.0])
-        self.assertEqual([v for _, v in self.distance_series],
+        self.assertEqual([x for x, _, _ in self.distance_series], [40.0])
+        self.assertEqual([v for _, v, _ in self.distance_series],
                          [v for _, v in self.series])
+
+    def test_distance_series_carries_the_leg_month(self):
+        """Each scatter point records the leg's calendar month for colours."""
+        self.assertEqual([m for _, _, m in self.distance_series],
+                         [D1.month])
 
     def test_skip_counters(self):
         """Every rejection rule must be counted exactly once here."""
@@ -328,6 +333,59 @@ class BuildEfficiencySeriesTest(unittest.TestCase):
             records, config)
         self.assertEqual([d for d, _ in series], [D1, D1 + timedelta(days=1)])
         self.assertEqual(skipped["implausible_estimate"], 0)
+
+
+class EffSeasonLinesTest(unittest.TestCase):
+    """Tests for analyze.eff_season_lines seasonal scatter splitting."""
+
+    POINTS = [
+        (10.0, 4.0, 1),    # Jan -> winter
+        (20.0, 4.1, 2),    # Feb -> winter
+        (30.0, 4.2, 7),    # Jul -> summer
+        (40.0, 4.3, 8),    # Aug -> summer
+        (50.0, 4.4, 11),   # Nov -> other
+    ]
+
+    def test_points_are_split_by_season(self):
+        """Each season line holds exactly the points of its months."""
+        lines = analyze.eff_season_lines(self.POINTS)
+        by_label = {label: (xs, ys, style) for label, xs, ys, style in lines}
+        self.assertEqual(sorted(by_label), [
+            "Other months", "Summer (Jun-Aug)", "Winter (Dec-Feb)"])
+        self.assertEqual(by_label["Summer (Jun-Aug)"][0], [30.0, 40.0])
+        self.assertEqual(by_label["Winter (Dec-Feb)"][0], [10.0, 20.0])
+        self.assertEqual(by_label["Other months"][0], [50.0])
+
+    def test_y_values_follow_their_points(self):
+        """Scatter y values stay paired with the leg distances."""
+        lines = analyze.eff_season_lines(self.POINTS)
+        by_label = {label: (xs, ys) for label, xs, ys, _ in lines}
+        self.assertEqual(by_label["Summer (Jun-Aug)"][1], [4.2, 4.3])
+        self.assertEqual(by_label["Winter (Dec-Feb)"][1], [4.0, 4.1])
+        self.assertEqual(by_label["Other months"][1], [4.4])
+
+    def test_styles_are_scatter_markers_with_season_colours(self):
+        """Points render as coloured dots with no connecting line."""
+        lines = analyze.eff_season_lines(self.POINTS)
+        styles = {label: style for label, _, _, style in lines}
+        self.assertEqual(styles["Summer (Jun-Aug)"]["color"],
+                         analyze.COLOR_SUMMER)
+        self.assertEqual(styles["Winter (Dec-Feb)"]["color"],
+                         analyze.COLOR_WINTER)
+        self.assertEqual(styles["Other months"]["color"], analyze.COLOR_SPOT)
+        for style in styles.values():
+            self.assertEqual(style["marker"], "o")
+            self.assertEqual(style["linewidth"], 0)
+
+    def test_empty_seasons_are_skipped(self):
+        """A season with no legs produces no line at all."""
+        lines = analyze.eff_season_lines([(10.0, 4.0, 7)])
+        self.assertEqual([label for label, _, _, _ in lines],
+                         ["Summer (Jun-Aug)"])
+
+    def test_no_points_no_lines(self):
+        """An empty scatter yields no lines, so the legend stays clean."""
+        self.assertEqual(analyze.eff_season_lines([]), [])
 
 
 class RollingAverageTest(unittest.TestCase):
